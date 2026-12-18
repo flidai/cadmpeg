@@ -2738,7 +2738,13 @@ fn decode_graph(
                         "track emitted Parasolid curves",
                     )? {
                         emit_curve(ctx, &mut out, carrier)?;
-                        if hosted && carrier.sense_reversed() && carrier.parameter_range.is_none() {
+                        // The hosted reading of the curve marker: the scan left the curve as
+                        // stored (`CurveMarkers::Hosted`), and a minus-sense conic without a range
+                        // is reversed here.
+                        if hosting.markers == CurveMarkers::Hosted
+                            && carrier.sense_reversed()
+                            && carrier.parameter_range.is_none()
+                        {
                             reverse_last_conic(&mut out);
                         }
                         if matches!(indexed, IndexedCurve::Derived(_)) {

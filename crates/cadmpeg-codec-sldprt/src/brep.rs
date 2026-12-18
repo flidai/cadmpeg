@@ -903,6 +903,36 @@ mod tests {
     }
 
     #[test]
+    fn a_hosted_scan_leaves_every_curve_as_stored() {
+        let (arena, policy) = scan_context();
+        let (ctx, _) =
+            cadmpeg_core::decode::DecodeContext::from_root_bytes(&[], &arena, &policy).unwrap();
+        let values = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.002];
+        let mut bytes = compact_carrier(tag::CIRCLE, 8, &values);
+        bytes.extend(with_edge_direction_marker(compact_carrier(
+            tag::CIRCLE,
+            9,
+            &values,
+        )));
+        let hosted = scan_carriers(&ctx, &bytes, super::CurveMarkers::Hosted).expect("hosted scan");
+        for attr in [8, 9] {
+            let Some(SolvedCurveGeometry::Circle(circle)) = hosted
+                .curve(attr)
+                .expect("circle")
+                .carrier()
+                .geometry
+                .solved()
+            else {
+                panic!("expected circle");
+            };
+            assert_eq!(*circle.frame().axis().as_raw(), Vector3::new(0.0, 0.0, 1.0));
+        }
+        // The record sense stays readable for the hosted graph build.
+        assert!(!hosted.curve(8).unwrap().carrier().sense_reversed());
+        assert!(hosted.curve(9).unwrap().carrier().sense_reversed());
+    }
+
+    #[test]
     fn against_edge_marker_turns_a_line_and_an_ellipse() {
         let (arena, policy) = scan_context();
         let (ctx, _) =
