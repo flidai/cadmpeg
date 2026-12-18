@@ -16,7 +16,7 @@
 //! directly. Untyped carriers use opaque IR geometry while resolvable topology
 //! remains available.
 
-use self::index::scan_carriers;
+use self::index::scan_carriers_stored;
 use self::spline::patch_nurbs_curve;
 
 use cadmpeg_core::decode::{DecodeContext, View};
@@ -109,6 +109,34 @@ mod tag {
     pub(super) const TORUS: u8 = 0x36;
 }
 
+/// How a body host reads the orientation marker of a compact analytic curve
+/// record.
+///
+/// A `SolidWorks` stream states `0x2b` for a curve whose stored parameter
+/// direction runs against its owning edge, from the start vertex to the end
+/// vertex, and `0x2d` for a curve that runs with it; the carrier scan turns the
+/// `0x2b` curves toward their edge. A hosted (Solid Edge) stream keeps its own
+/// reading: the scan leaves every curve as stored, and the hosted graph build
+/// reverses a circle or ellipse whose record sense is `-` (`0x2d`) and that
+/// states no parameter range (see [`CurveCarrier::sense_reversed`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CurveMarkers {
+    #[default]
+    SolidWorks,
+    Hosted,
+}
+
+impl CurveMarkers {
+    /// The marker byte of a curve that the carrier scan turns toward its
+    /// owning edge, if the host has one.
+    const fn against_edge(self) -> Option<u8> {
+        match self {
+            Self::SolidWorks => Some(0x2b),
+            Self::Hosted => None,
+        }
+    }
+}
+
 const COMPACT_REF_COUNT: usize = 5;
 const DELTAS_REF_STRIDE: usize = 3;
 const DELTAS_MARKER_OFFSET: usize = analytic::REFS + COMPACT_REF_COUNT * DELTAS_REF_STRIDE;
@@ -185,9 +213,33 @@ pub(crate) struct CurveCarrier {
     pub(crate) end: usize,
     pub(crate) geometry: CurveGeometry,
     parameter_range: Option<cadmpeg_ir::units::FiniteVector<2>>,
-    /// The record's sense character is `-`: the curve runs against its natural
-    /// parameterisation.
-    pub(crate) sense_reversed: bool,
+    /// The stored orientation marker of a compact analytic curve record.
+    pub(crate) marker: Option<u8>,
+}
+
+impl CurveCarrier {
+    /// The record's sense character is `-` (`0x2d`). A hosted decode reads it as
+    /// a curve that runs against its natural parameterisation.
+    pub(crate) fn sense_reversed(&self) -> bool {
+        self.marker == Some(b'-')
+    }
+
+    /// Rewrite the geometry so that its parameter direction is the owning
+    /// edge direction. Only lines, circles and ellipses carry the marker.
+    fn into_edge_oriented(mut self, markers: CurveMarkers) -> Self {
+        if self.marker.is_none() || self.marker != markers.against_edge() {
+            return self;
+        }
+        if let CurveGeometry::Solved(solved) = &mut self.geometry {
+            match solved {
+                SolvedCurveGeometry::Line(line) => line.reverse_parameterization(),
+                SolvedCurveGeometry::Circle(circle) => circle.reverse_parameterization(),
+                SolvedCurveGeometry::Ellipse(ellipse) => ellipse.reverse_parameterization(),
+                _ => {}
+            }
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -250,8 +302,7 @@ fn parse_carrier_at_marker(
         return None;
     }
 
-    let reversed = body.get(marker_at) == Some(&0x2d);
-    decode_carrier_values(tt, vals, attr, off, end, reversed)
+    decode_carrier_values(tt, vals, attr, off, end, body[marker_at])
 }
 
 /// Where the marker of a partition record with wide pointers lies, and the attribute.
@@ -359,16 +410,16 @@ fn decode_carrier_values(
     attr: u16,
     offset: usize,
     end: usize,
-    sense_reversed: bool,
+    marker: u8,
 ) -> Option<Carrier> {
     let curve = |geometry| {
         Carrier::Curve(CurveCarrier {
-            sense_reversed,
             attr,
             offset,
             end,
             geometry,
             parameter_range: None,
+            marker: Some(marker),
         })
     };
     let surface = |geometry| {
@@ -458,7 +509,7 @@ pub(crate) fn curve_by_attr(
     body: &[u8],
     attr: u16,
 ) -> Result<Option<CurveGeometry>, cadmpeg_core::CodecError> {
-    let carriers = scan_carriers(ctx, body)?;
+    let carriers = scan_carriers_stored(ctx, body)?;
     carriers
         .curve(attr)
         .map(|indexed| {
@@ -477,7 +528,7 @@ pub(crate) fn patch_compact_values(
     attr: u16,
     values: &[f64],
 ) -> Result<bool, cadmpeg_core::CodecError> {
-    let carriers = scan_carriers(ctx, body)?;
+    let carriers = scan_carriers_stored(ctx, body)?;
     let Some(indexed) = carriers.curve(attr) else {
         return Ok(false);
     };
@@ -508,7 +559,7 @@ pub(crate) fn patch_nurbs_by_attr(
     attr: u16,
     new: &cadmpeg_ir::geometry::nurbs::NurbsCurve,
 ) -> Result<bool, cadmpeg_core::CodecError> {
-    let carriers = scan_carriers(ctx, body)?;
+    let carriers = scan_carriers_stored(ctx, body)?;
     let Some(indexed) = carriers.curve(attr) else {
         return Ok(false);
     };
@@ -693,7 +744,8 @@ mod tests {
             &[1.0, 2.0, 3.0, 0.0, 0.0, 1.0],
         ));
 
-        let carriers = scan_carriers(&ctx, &bytes).expect("carrier scan");
+        let carriers =
+            scan_carriers(&ctx, &bytes, super::CurveMarkers::SolidWorks).expect("carrier scan");
 
         assert!(carriers.curve(7).is_some());
         assert!(carriers.curve(8).is_some());
@@ -767,7 +819,7 @@ mod tests {
             let Some(Carrier::Curve(carrier)) = parse_carrier(&bytes, 0) else {
                 panic!("expected curve carrier");
             };
-            assert_eq!(carrier.sense_reversed, reversed);
+            assert_eq!(carrier.sense_reversed(), reversed);
         }
     }
 
@@ -798,6 +850,92 @@ mod tests {
         assert!((major_radius - 2.2).abs() < 1.0e-12);
         assert!((minor_radius - 0.2).abs() < 1.0e-12);
         assert!(!carrier.orientation_reversed);
+    }
+
+    /// The marker of a curve record that runs with its owning edge.
+    fn with_edge_direction_marker(mut bytes: Vec<u8>) -> Vec<u8> {
+        const MARKER_AT: usize = 18;
+        assert_eq!(bytes[MARKER_AT], 0x2b);
+        bytes[MARKER_AT] = 0x2d;
+        bytes
+    }
+
+    fn scan_context() -> (
+        cadmpeg_core::decode::DecodeArena,
+        cadmpeg_core::decode::DecodePolicy,
+    ) {
+        (
+            cadmpeg_core::decode::DecodeArena::new(),
+            cadmpeg_core::decode::DecodePolicy::service(),
+        )
+    }
+
+    #[test]
+    fn against_edge_marker_turns_a_circle_toward_the_edge_direction() {
+        let (arena, policy) = scan_context();
+        let (ctx, _) =
+            cadmpeg_core::decode::DecodeContext::from_root_bytes(&[], &arena, &policy).unwrap();
+        let values = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.002];
+        let against = compact_carrier(tag::CIRCLE, 8, &values);
+        let with_edge = with_edge_direction_marker(compact_carrier(tag::CIRCLE, 9, &values));
+        let mut bytes = against;
+        bytes.extend(with_edge);
+
+        let axis_of = |index: &super::index::CarrierIndex, attr: u16| {
+            let Some(SolvedCurveGeometry::Circle(circle)) = index
+                .curve(attr)
+                .expect("circle")
+                .carrier()
+                .geometry
+                .solved()
+            else {
+                panic!("expected circle");
+            };
+            *circle.frame().axis().as_raw()
+        };
+        let oriented =
+            scan_carriers(&ctx, &bytes, super::CurveMarkers::SolidWorks).expect("oriented scan");
+        let stored = super::index::scan_carriers_stored(&ctx, &bytes).expect("stored scan");
+
+        assert_eq!(axis_of(&oriented, 8), Vector3::new(0.0, 0.0, -1.0));
+        assert_eq!(axis_of(&oriented, 9), Vector3::new(0.0, 0.0, 1.0));
+        assert_eq!(axis_of(&stored, 8), Vector3::new(0.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn against_edge_marker_turns_a_line_and_an_ellipse() {
+        let (arena, policy) = scan_context();
+        let (ctx, _) =
+            cadmpeg_core::decode::DecodeContext::from_root_bytes(&[], &arena, &policy).unwrap();
+        let mut bytes = compact_carrier(tag::LINE, 7, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        bytes.extend(compact_carrier(
+            tag::ELLIPSE,
+            8,
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.004, 0.002],
+        ));
+
+        let carriers =
+            scan_carriers(&ctx, &bytes, super::CurveMarkers::SolidWorks).expect("oriented scan");
+
+        let Some(SolvedCurveGeometry::Line(line)) =
+            carriers.curve(7).expect("line").carrier().geometry.solved()
+        else {
+            panic!("expected line");
+        };
+        assert_eq!(*line.direction().as_raw(), Vector3::new(-1.0, 0.0, 0.0));
+        let Some(SolvedCurveGeometry::Ellipse(ellipse)) = carriers
+            .curve(8)
+            .expect("ellipse")
+            .carrier()
+            .geometry
+            .solved()
+        else {
+            panic!("expected ellipse");
+        };
+        assert_eq!(
+            *ellipse.frame().axis().as_raw(),
+            Vector3::new(0.0, 0.0, -1.0)
+        );
     }
 
     #[test]

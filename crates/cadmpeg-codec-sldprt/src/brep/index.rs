@@ -224,6 +224,19 @@ impl CarrierIndex {
     }
 }
 
+impl CarrierIndex {
+    /// Turn each exact compact curve toward its owning edge, as `markers` reads the stored
+    /// orientation marker. Patching reads the stored form, so only a decode applies this.
+    pub(super) fn into_edge_oriented(mut self, markers: super::CurveMarkers) -> Self {
+        for curve in self.curves.values_mut() {
+            if let IndexedCurve::Exact(carrier) = curve {
+                *carrier = carrier.clone().into_edge_oriented(markers);
+            }
+        }
+        self
+    }
+}
+
 fn merge_missing_map<K: Eq + Hash, V>(
     ctx: &DecodeContext<'_>,
     target: &mut HashMap<K, V>,
@@ -244,6 +257,16 @@ fn merge_missing_map<K: Eq + Hash, V>(
 /// the partition carrier remains authoritative and a deltas carrier fills only
 /// an absent identity.
 pub(super) fn scan_carriers(
+    ctx: &DecodeContext<'_>,
+    body: &[u8],
+    markers: super::CurveMarkers,
+) -> Result<CarrierIndex, cadmpeg_core::CodecError> {
+    Ok(scan_carriers_stored(ctx, body)?.into_edge_oriented(markers))
+}
+
+/// Scan the carriers with the stored parameter direction of every curve.
+/// Patching rewrites stored values, so it reads the stored form.
+pub(super) fn scan_carriers_stored(
     ctx: &DecodeContext<'_>,
     body: &[u8],
 ) -> Result<CarrierIndex, cadmpeg_core::CodecError> {
@@ -329,7 +352,7 @@ mod tests {
         let (ctx, _) =
             cadmpeg_core::decode::DecodeContext::from_root_bytes(&body, &arena, &policy).unwrap();
         let (result, allocations) = crate::test_support::allocation::count_allocations(|| {
-            super::scan_carriers(&ctx, &body)
+            super::scan_carriers(&ctx, &body, crate::brep::CurveMarkers::SolidWorks)
         });
         let Err(cadmpeg_core::CodecError::ResourceLimit(limit)) = result else {
             panic!("work refusal");
@@ -384,7 +407,7 @@ mod tests {
                 cadmpeg_core::decode::DecodeContext::from_root_bytes(&bytes, &arena, &policy)
                     .expect("test carrier bytes fit the root limit");
             let Err(cadmpeg_core::CodecError::ResourceLimit(limit)) =
-                super::scan_carriers(&ctx, &bytes)
+                super::scan_carriers(&ctx, &bytes, crate::brep::CurveMarkers::SolidWorks)
             else {
                 panic!("expected a carrier resource refusal");
             };
@@ -405,7 +428,7 @@ mod tests {
                     cadmpeg_core::decode::DecodeContext::from_root_bytes(&bytes, &arena, &policy)
                         .expect("test carrier bytes fit the root limit");
                 let Err(cadmpeg_core::CodecError::ResourceLimit(repeated)) =
-                    super::scan_carriers(&ctx, &bytes)
+                    super::scan_carriers(&ctx, &bytes, crate::brep::CurveMarkers::SolidWorks)
                 else {
                     panic!("one unit below the carrier request must refuse");
                 };

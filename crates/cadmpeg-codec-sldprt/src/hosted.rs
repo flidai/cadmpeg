@@ -21,6 +21,7 @@ use cadmpeg_ir::unknown::UnknownRecord;
 use cadmpeg_ir::StreamName;
 
 use crate::brep::graph::{decode_bodies_in, Hosting};
+use crate::brep::CurveMarkers;
 use crate::decode::{bind_opaque_geometry, brep_losses};
 use crate::parasolid::{is_body_stream, stream_header, StreamHeader};
 
@@ -114,6 +115,7 @@ pub fn decode_hosted_brep(
         Hosting {
             rules: true,
             diagnostics,
+            markers: CurveMarkers::Hosted,
         },
     )?;
     bind_opaque_geometry(ctx, &mut brep, source)?;
