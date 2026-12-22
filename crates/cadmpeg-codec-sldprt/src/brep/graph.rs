@@ -1473,7 +1473,8 @@ fn edge_parameter_range(
     carrier: &CurveCarrier,
     endpoints: Option<[cadmpeg_ir::math::Point3; 2]>,
 ) -> Result<Option<([f64; 2], bool)>, cadmpeg_core::CodecError> {
-    const TOLERANCE_MM: f64 = 1.0e-7;
+    // The range came from end points that agree with the curve within this tolerance.
+    const TOLERANCE_MM: f64 = super::subset::POINT_TOLERANCE_MM;
 
     let Some(range) = carrier.parameter_range else {
         return Ok(None);

@@ -12,7 +12,9 @@ use super::{CurveCarrier, LEN_TO_MM};
 
 const TAG: u8 = 0x85;
 const PAYLOAD_LEN: usize = 2 + 8 * 8;
-const POINT_TOLERANCE_MM: f64 = 1.0e-7;
+/// The Parasolid session precision, 1e-8 m. A stored end point and the source
+/// curve at the stored parameter are the same point within it.
+pub(super) const POINT_TOLERANCE_MM: f64 = 1.0e-5;
 
 fn point_at(
     ctx: &DecodeContext<'_>,
@@ -79,9 +81,7 @@ fn point_at(
 }
 
 fn close(left: Point3, right: Point3) -> bool {
-    (left.x - right.x).abs() <= POINT_TOLERANCE_MM
-        && (left.y - right.y).abs() <= POINT_TOLERANCE_MM
-        && (left.z - right.z).abs() <= POINT_TOLERANCE_MM
+    left.distance(right) <= POINT_TOLERANCE_MM
 }
 
 /// Decode `00 85` wrappers whose stored bounds agree with their source curve.
@@ -423,6 +423,19 @@ mod tests {
         assert!(scan(&ctx, &bytes, &carriers())
             .expect("subset scan")
             .is_empty());
+    }
+
+    #[test]
+    fn accepts_bounds_within_the_session_precision_only() {
+        let ctx = cadmpeg_test_support::service_decode_context();
+        for (offset, count) in [(2.0e-9, 1), (2.0e-8, 0)] {
+            let mut bytes = wrapper(0.005, false);
+            bytes[21..29].copy_from_slice(&f64::to_be_bytes(offset));
+            assert_eq!(
+                scan(&ctx, &bytes, &carriers()).expect("subset scan").len(),
+                count
+            );
+        }
     }
 
     #[test]
