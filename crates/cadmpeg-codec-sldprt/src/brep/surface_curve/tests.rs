@@ -173,6 +173,26 @@ fn a_surface_curve_with_an_original_or_a_tolerance_stays_untyped() {
 
 #[test]
 fn a_parameter_curve_that_needs_too_many_segments_stays_untyped() {
-    let curve = parameter_curve(1, &[0.0, 0.0, 1.0e9, 0.01], &[2, 2], &[0.0, 1.0]);
-    assert!(decoded(&body(surface_curve(1, NULL_TOLERANCE), curve)).is_none());
+    let turns = |count: f64| {
+        let angle = count * std::f64::consts::TAU;
+        let curve = parameter_curve(1, &[0.0, 0.0, angle, 0.01], &[2, 2], &[0.0, 1.0]);
+        decoded(&body(surface_curve(1, NULL_TOLERANCE), curve))
+    };
+    assert!(turns(2.0).is_some());
+    assert!(turns(50.0).is_none());
+    // The bound covers the whole curve, not each knot span.
+    let spans = |count: u16| {
+        let last = usize::from(count);
+        let poles: Vec<f64> = (0..=count)
+            .flat_map(|pole| [f64::from(pole), 0.0])
+            .collect();
+        let mut multiplicities = vec![1; last + 1];
+        multiplicities[0] = 2;
+        multiplicities[last] = 2;
+        let knots: Vec<f64> = (0..=count).map(f64::from).collect();
+        let curve = parameter_curve(1, &poles, &multiplicities, &knots);
+        decoded(&body(surface_curve(1, NULL_TOLERANCE), curve))
+    };
+    assert!(spans(10).is_some());
+    assert!(spans(60).is_none());
 }

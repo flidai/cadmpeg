@@ -28,8 +28,10 @@ const FIT_TOLERANCE_MM: f64 = 1.0e-7;
 /// The cubic error bound needs the parameter curve's derivatives through the
 /// third, and that its fourth derivative is zero.
 const MAX_DEGREE: usize = 3;
-/// The most cubic segments that represent one knot span.
-const MAX_SPAN_SEGMENTS: u32 = 4096;
+/// The most cubic segments that represent one curve. A thread helix of many
+/// turns needs thousands, and a modeler spends minutes on such a curve, so its
+/// edge stays untyped.
+const MAX_SEGMENTS: u32 = 512;
 
 /// One `00 89` record: its offsets and references.
 struct Record {
@@ -209,10 +211,10 @@ fn segment_count(controls: &[Point2], radius: f64) -> Option<u32> {
             + 3.0 * second * second
             + 4.0 * first * third);
     let count = (fourth / (384.0 * FIT_TOLERANCE_MM)).powf(0.25).ceil();
-    if !count.is_finite() || count > f64::from(MAX_SPAN_SEGMENTS) {
+    if !count.is_finite() || count > f64::from(MAX_SEGMENTS) {
         return None;
     }
-    (1..=MAX_SPAN_SEGMENTS).find(|candidate| f64::from(*candidate) >= count)
+    (1..=MAX_SEGMENTS).find(|candidate| f64::from(*candidate) >= count)
 }
 
 /// The cubic B-spline of a parameter curve on a circular cylinder: exact in
@@ -241,6 +243,7 @@ fn cylinder_curve(
     };
     let mut knots = Vec::new();
     let mut poles = Vec::new();
+    let mut remaining = MAX_SEGMENTS;
     for span in degree..curve.poles.len() {
         let (low, high) = (curve.knots[span], curve.knots[span + 1]);
         if low >= high {
@@ -250,9 +253,12 @@ fn cylinder_curve(
             return Ok(None);
         };
         let controls = &controls[..=degree];
-        let Some(segments) = segment_count(controls, radius) else {
+        let Some((segments, left)) = segment_count(controls, radius)
+            .and_then(|segments| Some((segments, remaining.checked_sub(segments)?)))
+        else {
             return Ok(None);
         };
+        remaining = left;
         ctx.charge_work(u64::from(segments), "fit Parasolid surface curve")?;
         let step = f64::from(segments).recip();
         let sample = |index: u32| {
