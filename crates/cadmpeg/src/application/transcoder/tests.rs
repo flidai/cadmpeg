@@ -448,3 +448,46 @@ fn loss_policy_cli_preserves_omission_and_rejects_allow_spelling() {
             .unwrap_err();
     assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
 }
+
+/// A design-history error does not refuse a STEP export, which carries no
+/// design history. Every other error, and every other format, still refuses.
+#[cfg(feature = "step")]
+#[test]
+fn sketch_errors_do_not_refuse_a_step_export() {
+    use cadmpeg_ir::report::check::{Check, Finding};
+    use cadmpeg_ir::report::Severity;
+
+    let mut ir = CadIr::empty();
+    ir.model.sketches.push(cadmpeg_ir::sketches::Sketch {
+        id: cadmpeg_ir::sketches::SketchId::mint("test:model:sketch#1").expect("valid sketch id"),
+        name: None,
+        configuration: None,
+        visible: None,
+        placement: cadmpeg_ir::sketches::SketchPlacement::Unresolved {},
+        profiles: cadmpeg_ir::sketches::SketchProfiles::default(),
+        native_ref: None,
+    });
+    let base =
+        cadmpeg_ir::validate_neutral(&ir, Vec::new()).expect("resource allocation did not fail");
+    let blocks = |check, entity: Option<&str>, format| {
+        let mut validation = base.clone();
+        validation.findings = vec![Finding {
+            check,
+            severity: Severity::Error,
+            message: "defect".into(),
+            entity: entity.map(Into::into),
+        }];
+        super::blocks_export(&validation, &ir, format)
+    };
+    let sketch = Some("test:model:sketch#1");
+    assert!(!blocks(Check::GeometricConsistency, sketch, Format::Step));
+    assert!(!blocks(Check::ReferentialIntegrity, sketch, Format::Step));
+    assert!(blocks(Check::Identity, sketch, Format::Step));
+    assert!(blocks(Check::ArenaOrder, None, Format::Step));
+    assert!(blocks(
+        Check::GeometricConsistency,
+        Some("test:brep:edge#1"),
+        Format::Step
+    ));
+    assert!(blocks(Check::GeometricConsistency, sketch, Format::Cadir));
+}

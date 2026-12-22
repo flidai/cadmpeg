@@ -13,7 +13,7 @@ native CAD or CADIR ── load + decode/parse ──> CadIr
                                                 └── convert ── check + plan + write ──> output artifact
 ```
 
-- `convert` loads or decodes, checks, then writes another format. `--allow-errors` writes after check errors.
+- `convert` loads or decodes, checks, then writes another format. `--allow-errors` writes after check errors. A STEP export does not refuse a consistency or reference error of a sketch or feature record, because STEP output carries no design history.
 - `inspect` detects a codec and reports container structure without decoding geometry.
 - `diff` reads or decodes two inputs and compares units, tolerances, the neutral model, native namespaces, source metadata, source annotations, and retained records. ID-bearing records match by globally unique IDs. Vector position is not entity identity. A source attribute whose key ends in `_local_sha256` holds a machine-local content digest, which no two platforms reproduce; `diff` reports a difference in one under a separate informational section and keeps status 0.
 - `check` reads or decodes an input and checks IR invariants. Decoder and export admission subsets are in [admissibility-routes.md](admissibility-routes.md).
