@@ -343,6 +343,30 @@ pub(crate) mod intersection_composite {
     pub(crate) const PAYLOAD: usize = 17;
 }
 
+/// Byte offsets for the `surface_curve_00_89` record.
+///
+/// Spec §7.3. Record length 31 B.
+///
+/// ```text
+/// Body-relative, after the two-byte `00 89` tag and its optional `ff` byte.
+/// ```
+pub(crate) mod surface_curve_00_89 {
+    /// Record length in bytes. Spec §7.3.
+    pub(crate) const LEN: usize = 31;
+    /// Offset of `attr` (`u16`, big-endian). Spec §7.3.
+    pub(crate) const ATTR: usize = 0;
+    /// Offset of `marker` (`u8`). Spec §7.3.
+    pub(crate) const MARKER: usize = 16;
+    /// Offset of `surface` (`u16`, big-endian). Spec §7.3.
+    pub(crate) const SURFACE: usize = 17;
+    /// Offset of `parameter_curve` (`u16`, big-endian). Spec §7.3.
+    pub(crate) const PARAMETER_CURVE: usize = 19;
+    /// Offset of `original` (`u16`, big-endian). Spec §7.3.
+    pub(crate) const ORIGINAL: usize = 21;
+    /// Offset of `tolerance` (`f64`, big-endian). Spec §7.3.
+    pub(crate) const TOLERANCE: usize = 23;
+}
+
 /// Byte offsets for the `support_uv_00_cc` record.
 ///
 /// Spec §7.3. Record length 7 B.

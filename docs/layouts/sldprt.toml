@@ -1109,6 +1109,71 @@ source = "spec"
 anchor = "payload u16 BE[6] = [support0, support1, chart, term_start, term_end, uv]"
 
 [[record]]
+name = "surface_curve_00_89"
+kind = "byte"
+section = "7.3"
+anchor = "00 89 [ff]? attr u16 BE ordinal u32 BE refs u16 BE[5] marker u8 (0x2b|0x2d) surface u16 BE parameter_curve u16 BE original u16 BE tolerance f64 BE"
+size = 31
+endianness = "big"
+note = "Body-relative, after the two-byte `00 89` tag and its optional `ff` byte."
+
+[[record.field]]
+name = "attr"
+offset = 0
+type = "u16"
+source = "spec"
+anchor = "00 89 [ff]? attr u16 BE ordinal u32 BE"
+
+[[record.field]]
+name = "ordinal"
+offset = 2
+type = "u32"
+source = "spec"
+anchor = "ordinal u32 BE refs u16 BE[5]"
+
+[[record.field]]
+name = "refs"
+offset = 6
+type = "u16[5]"
+source = "spec"
+anchor = "refs u16 BE[5] marker u8 (0x2b|0x2d)"
+
+[[record.field]]
+name = "marker"
+offset = 16
+type = "u8"
+source = "spec"
+anchor = "marker u8 (0x2b|0x2d) surface u16 BE"
+
+[[record.field]]
+name = "surface"
+offset = 17
+type = "u16"
+source = "spec"
+anchor = "surface u16 BE parameter_curve u16 BE"
+
+[[record.field]]
+name = "parameter_curve"
+offset = 19
+type = "u16"
+source = "spec"
+anchor = "parameter_curve u16 BE original u16 BE"
+
+[[record.field]]
+name = "original"
+offset = 21
+type = "u16"
+source = "spec"
+anchor = "original u16 BE tolerance f64 BE"
+
+[[record.field]]
+name = "tolerance"
+offset = 23
+type = "f64"
+source = "spec"
+anchor = "tolerance f64 BE"
+
+[[record]]
 name = "chart_00_28"
 kind = "byte"
 section = "7.3"

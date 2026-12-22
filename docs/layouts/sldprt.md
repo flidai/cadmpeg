@@ -422,6 +422,23 @@ Body-relative, after the two-byte `00 26` tag. The intersection-data form replac
 | 16 | 1 | `marker` | `u8` | big | spec | marker u8 (0x2b\|0x2d) |
 | 17 | 12 | `payload` | `u16[6]` | big | spec | payload u16 BE[6] = [support0, support1, chart, term_start, term_end, uv] |
 
+## `surface_curve_00_89`
+
+Spec §7.3 · layout: byte offsets · size: 31 B
+
+Body-relative, after the two-byte `00 89` tag and its optional `ff` byte.
+
+| Offset | Size | Field | Type | Endian | Src | Meaning |
+| -----: | ---: | ----- | ---- | ------ | --- | ------- |
+| 0 | 2 | `attr` | `u16` | big | spec | 00 89 [ff]? attr u16 BE ordinal u32 BE |
+| 2 | 4 | `ordinal` | `u32` | big | spec | ordinal u32 BE refs u16 BE[5] |
+| 6 | 10 | `refs` | `u16[5]` | big | spec | refs u16 BE[5] marker u8 (0x2b\|0x2d) |
+| 16 | 1 | `marker` | `u8` | big | spec | marker u8 (0x2b\|0x2d) surface u16 BE |
+| 17 | 2 | `surface` | `u16` | big | spec | surface u16 BE parameter_curve u16 BE |
+| 19 | 2 | `parameter_curve` | `u16` | big | spec | parameter_curve u16 BE original u16 BE |
+| 21 | 2 | `original` | `u16` | big | spec | original u16 BE tolerance f64 BE |
+| 23 | 8 | `tolerance` | `f64` | big | spec | tolerance f64 BE |
+
 ## `chart_00_28`
 
 Spec §7.3 · layout: byte offsets · size: 52 B

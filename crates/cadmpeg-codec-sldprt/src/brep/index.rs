@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::{
-    blend, intersection, offset, spline, subset, sweep, Carrier, CurveCarrier, SurfaceCarrier,
+    blend, intersection, offset, spline, subset, surface_curve, sweep, Carrier, CurveCarrier,
+    SurfaceCarrier,
 };
 use cadmpeg_core::decode::DecodeContext;
 use cadmpeg_ir::report::loss::LossNote;
@@ -166,6 +167,22 @@ impl CarrierIndex {
         self.curves
             .entry(intersection.carrier.attr)
             .or_insert(IndexedCurve::Derived(intersection));
+        Ok(())
+    }
+
+    /// Index a curve unless its identity already has a carrier.
+    fn insert_missing_curve(
+        &mut self,
+        ctx: &DecodeContext<'_>,
+        curve: IndexedCurve,
+    ) -> Result<(), cadmpeg_core::CodecError> {
+        let attr = curve.carrier().attr;
+        ctx.admit_hash_map_entry(
+            &mut self.curves,
+            &attr,
+            "index SLDPRT surface curve carriers",
+        )?;
+        self.curves.entry(attr).or_insert(curve);
         Ok(())
     }
 
@@ -335,7 +352,10 @@ pub(super) fn scan_carriers_with(
     {
         out.insert_intersection(ctx, intersection)?;
     }
-    // A bounded curve can name an exact curve or an intersection curve.
+    for carrier in surface_curve::scan(ctx, body, &out)? {
+        out.insert_missing_curve(ctx, IndexedCurve::Exact(carrier))?;
+    }
+    // A bounded curve can name an exact curve, a surface curve, or an intersection curve.
     for curve in subset::scan(ctx, body, &out)? {
         match curve {
             IndexedCurve::Exact(carrier) => out.insert(ctx, Carrier::Curve(carrier))?,

@@ -8,7 +8,7 @@ use cadmpeg_ir::geometry::{
     nurbs::{knots_nondecreasing, NurbsCurve, NurbsPoleGrid, NurbsPoles3, NurbsSurface},
     CurveGeometry, SolvedCurveGeometry, SolvedSurfaceGeometry, SurfaceGeometry,
 };
-use cadmpeg_ir::math::Point3;
+use cadmpeg_ir::math::{Point2, Point3};
 use cadmpeg_ir::report::loss::LossNote;
 
 use cadmpeg_core::decode::{index_from_u32, DecodeContext, View};
@@ -18,6 +18,7 @@ use super::{CurveCarrier, SurfaceCarrier, LEN_TO_MM};
 use crate::layout::bspline_array_header as arr_hdr;
 use crate::layout::bspline_compact_array_header as compact_arr;
 use crate::layout::bspline_surface_descriptor as surf_desc;
+use crate::layout::compact_analytic_header as analytic;
 
 #[derive(Debug, Default)]
 struct Arrays {
@@ -407,9 +408,23 @@ fn exact_f64_array(
         .then_some(selected))
 }
 
+/// Vertex dimensions of a model-space curve: polynomial and rational.
+const MODEL_DIMENSIONS: std::ops::RangeInclusive<usize> = 3..=4;
+/// Vertex dimension of a polynomial curve in the parameters of a surface.
+const PARAMETER_DIMENSION: std::ops::RangeInclusive<usize> = 2..=2;
+
 fn scan_curve_descriptors(
     ctx: &DecodeContext<'_>,
     bytes: &[u8],
+) -> Result<HashMap<u16, CurveDescriptor>, cadmpeg_core::CodecError> {
+    scan_descriptors(ctx, bytes, &MODEL_DIMENSIONS)
+}
+
+/// The `00 88` descriptors whose vertex dimension is in `dimensions`.
+fn scan_descriptors(
+    ctx: &DecodeContext<'_>,
+    bytes: &[u8],
+    dimensions: &std::ops::RangeInclusive<usize>,
 ) -> Result<HashMap<u16, CurveDescriptor>, cadmpeg_core::CodecError> {
     ctx.charge_work(
         cadmpeg_core::decode::u64_from_index(bytes.len()),
@@ -446,7 +461,7 @@ fn scan_curve_descriptors(
         let Some(knot_attr) = View::u16_be_at(bytes, p + 23) else {
             continue;
         };
-        if attr <= 1 || !(dimension == 3 || dimension == 4) || control_count == 0 {
+        if attr <= 1 || !dimensions.contains(&dimension) || control_count == 0 {
             continue;
         }
         ctx.admit_hash_map_entry(&mut out, &attr, "collect Parasolid curve descriptors")?;
@@ -1222,6 +1237,101 @@ pub(crate) fn scan_curve_carriers(
             end: off + 2,
             geometry: CurveGeometry::Solved(SolvedCurveGeometry::Nurbs(nurbs)),
             parameter_range: None,
+        });
+    }
+    Ok(out)
+}
+
+/// A polynomial B-spline in the parameters of a surface.
+pub(super) struct ParameterCurve {
+    pub(super) degree: usize,
+    pub(super) knots: Vec<f64>,
+    pub(super) poles: Vec<Point2>,
+}
+
+/// Decode the `00 86` carriers whose descriptor states two coordinates per
+/// pole, keyed by carrier attribute. The carrier names its descriptor in the
+/// reference after the orientation marker.
+pub(super) fn scan_parameter_curves(
+    ctx: &DecodeContext<'_>,
+    bytes: &[u8],
+) -> Result<HashMap<u16, ParameterCurve>, cadmpeg_core::CodecError> {
+    let descriptors = scan_descriptors(ctx, bytes, &PARAMETER_DIMENSION)?;
+    let mut out = HashMap::new();
+    if descriptors.is_empty() {
+        return Ok(out);
+    }
+    let referenced_attrs = ctx.collect_hash_set(
+        descriptors.values().flat_map(|descriptor| {
+            [
+                descriptor.control_attr,
+                descriptor.multiplicity_attr,
+                descriptor.knot_attr,
+            ]
+        }),
+        "index Parasolid parameter curve array references",
+    )?;
+    let arrays = scan_arrays(ctx, bytes, Some(&referenced_attrs), None)?;
+    ctx.charge_work(
+        cadmpeg_core::decode::u64_from_index(bytes.len()),
+        "scan Parasolid parameter curve wrappers",
+    )?;
+    for off in 0..bytes.len().checked_sub(6).map_or(0, |end| end) {
+        if bytes.get(off..off + 2) != Some(&[0x00, 0x86]) {
+            continue;
+        }
+        let body = off + 2 + usize::from(bytes.get(off + 2) == Some(&0xff));
+        let marker = body + analytic::MARKER;
+        if !matches!(bytes.get(marker), Some(0x2b | 0x2d)) {
+            continue;
+        }
+        let (Some(attr), Some(descriptor)) = (
+            View::u16_be_at(bytes, body),
+            View::u16_be_at(bytes, marker + 1).and_then(|attr| descriptors.get(&attr)),
+        ) else {
+            continue;
+        };
+        let (Some(control), Some(multiplicities), Some(unique_knots)) = (
+            arrays.f64s.get(&descriptor.control_attr),
+            arrays.u16s.get(&descriptor.multiplicity_attr),
+            arrays.f64s.get(&descriptor.knot_attr),
+        ) else {
+            continue;
+        };
+        let degree = index_from_u32(descriptor.degree);
+        if degree == 0
+            || descriptor.control_count <= degree
+            || descriptor.control_count.checked_mul(2) != Some(control.len())
+            || !control
+                .iter()
+                .chain(unique_knots)
+                .all(|value| value.is_finite())
+            || !knots_nondecreasing(unique_knots, |count| {
+                ctx.charge_work(count, "IR NURBS knot order")
+            })?
+        {
+            continue;
+        }
+        let expected = descriptor.control_count + degree + 1;
+        let Some(knots) = expanded_knots(ctx, unique_knots, multiplicities, expected)?
+            .filter(|knots| knots.len() == expected)
+        else {
+            continue;
+        };
+        let mut poles = ctx.collection_vec(
+            descriptor.control_count,
+            "decode Parasolid parameter curve poles",
+        )?;
+        poles.extend(
+            control
+                .chunks_exact(2)
+                .map(|pole| Point2::new(pole[0], pole[1])),
+        );
+        ctx.admit_hash_map_entry(&mut out, &attr, "collect Parasolid parameter curves")?;
+        out.entry(attr).or_insert(ParameterCurve {
+            degree,
+            knots,
+            poles,
         });
     }
     Ok(out)

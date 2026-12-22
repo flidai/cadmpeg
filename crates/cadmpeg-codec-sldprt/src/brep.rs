@@ -48,6 +48,7 @@ mod intersection;
 mod offset;
 pub(crate) mod spline;
 mod subset;
+mod surface_curve;
 mod sweep;
 pub(crate) mod topology;
 mod typed;
