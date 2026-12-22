@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 /// An exact carrier or a derived intersection carrier.
+#[derive(Debug)]
 pub(super) enum IndexedCurve {
     Exact(CurveCarrier),
     Derived(intersection::IntersectionCarrier),
@@ -152,7 +153,7 @@ impl CarrierIndex {
         self.blend_support_pairs.get(&attr)
     }
 
-    fn insert_intersection(
+    pub(super) fn insert_intersection(
         &mut self,
         ctx: &DecodeContext<'_>,
         intersection: intersection::IntersectionCarrier,
@@ -324,9 +325,6 @@ pub(super) fn scan_carriers_with(
     for carrier in spline::scan_surface_carriers(ctx, body, &mut lane_refusals)?.into_values() {
         out.insert(ctx, Carrier::Surface(carrier))?;
     }
-    for carrier in subset::scan(ctx, body, &out)? {
-        out.insert(ctx, Carrier::Curve(carrier))?;
-    }
     out.sweeps = sweep::scan_sweep_carriers(ctx, body)?;
     let blend::BlendCarriers { blends, pairs } = blend::scan(ctx, body, wide)?;
     out.blends = blends;
@@ -336,6 +334,13 @@ pub(super) fn scan_carriers_with(
         intersection::scan_intersection_carriers(ctx, body, wide, &mut lane_refusals)?.into_values()
     {
         out.insert_intersection(ctx, intersection)?;
+    }
+    // A bounded curve can name an exact curve or an intersection curve.
+    for curve in subset::scan(ctx, body, &out)? {
+        match curve {
+            IndexedCurve::Exact(carrier) => out.insert(ctx, Carrier::Curve(carrier))?,
+            IndexedCurve::Derived(intersection) => out.insert_intersection(ctx, intersection)?,
+        }
     }
     out.lane_refusals = lane_refusals;
     Ok(out)

@@ -40,13 +40,14 @@ struct Chart {
 }
 
 /// One validated intersection curve and its solved chart.
+#[derive(Debug)]
 pub(super) struct IntersectionCarrier {
     pub(super) carrier: CurveCarrier,
     pub(super) support_data: IntersectionSupportData,
 }
 
 /// Ordered supports and optional UV lanes for the model-space chart curve.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(super) struct IntersectionSupportData {
     pub(super) supports: [u16; 2],
     pub(super) fit_tolerance_mm: f64,
