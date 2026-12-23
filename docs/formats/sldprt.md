@@ -1364,7 +1364,7 @@ The bare `00 10.refs[0]` coedge anchors the stored edge direction. A prefixed de
 
 The vertex-use of a coedge is the vertex where the coedge ends, so the neutral edge above runs against the stored edge. Each neutral coedge therefore has the sense opposite to its marker, and each neutral loop follows the `refs[2]` links. The curve markers (§5) state the direction of a curve against the neutral edge.
 
-The marker of the bridge `00 0e` is the sense of the face against its surface record, and the marker of the surface record is the sense of that surface against its natural normal: `0x2b` for the same direction and `0x2d` for the opposite. The face normal is the natural normal of the surface when the two markers are equal and its opposite when they differ. This is read on the analytic (`00 32` to `00 36`), B-spline (`00 7c`), swept and spun (`00 43`, `00 44`) records; the decoder does not apply the marker of an offset (`00 3c`) or blend (`00 38`) record. Each loop runs anticlockwise about the face normal. The coedge markers of an edge do not state the senses of its two faces: both loops of a closed shell run anticlockwise about the outward normals, so the two uses of an edge have opposite markers whatever the two face senses are.
+The marker of the bridge `00 0e` is the sense of the face against its surface record, and the marker of the surface record is the sense of that surface against its natural normal: `0x2b` for the same direction and `0x2d` for the opposite. The face normal is the natural normal of the surface when the two markers are equal and its opposite when they differ. This is read on the analytic (`00 32` to `00 36`), B-spline (`00 7c`), swept and spun (`00 43`, `00 44`) records; the decoder does not apply the marker of an offset (`00 3c`) or blend (`00 38`) record. The natural normal of a blend points away from the ball centre. Each loop runs anticlockwise about the face normal. The coedge markers of an edge do not state the senses of its two faces: both loops of a closed shell run anticlockwise about the outward normals, so the two uses of an edge have opposite markers whatever the two face senses are.
 
 ### 4.3 Deltas encodings
 
@@ -1703,6 +1703,8 @@ A `00 3c` surface carrier defines an exact signed normal offset from one support
              discriminator u8 ('V'|'I'|'U')  true_offset u8 (0|1)
              support u16 BE  distance f64 BE
 ```
+
+The distance runs along the natural normal of the support. The solved B-spline of a spun or swept support can have the opposite normal; the decoder then negates the distance, when the vertices of the face show it.
 
 The compact partition record is 31 bytes from the `00 3c` tag through `distance`. The deltas form stores each common-header reference and `support` as `[hi][lo][01]`. A deltas status frame can continue after `distance`; that continuation is not part of the surface carrier.
 

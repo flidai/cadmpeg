@@ -271,6 +271,26 @@ fn a_meridian_arc_keeps_its_latitudes_between_the_poles() {
     }
 }
 #[test]
+fn a_meridian_arc_without_a_range_runs_between_its_vertices() {
+    let at = |angle: f64| Point3::new(0., angle.sin(), angle.cos());
+    let circle = cadmpeg_ir::geometry::analytic::CircleCurve::try_new(
+        Point3::new(0., 0., 0.),
+        Vector3::new(1., 0., 0.),
+        Vector3::new(0., 0., 1.),
+        1.0,
+    )
+    .unwrap();
+    // The binormal of the frame is -y, so the parameter is the negative of the angle.
+    for [from, to] in [[0.0, 1.5], [3.0, 4.5], [5.5, 6.5], [1.0, 0.5]] {
+        let [start, end] = circle_arc(&circle, at(-from), at(-to)).expect("arc");
+        assert!((start - from).abs() < 1.0e-12);
+        assert!((end - start - (to - from).rem_euclid(std::f64::consts::TAU)).abs() < 1.0e-12);
+    }
+    let zero = circle_arc(&circle, at(1.0e-16), at(-1.0)).expect("arc");
+    assert!(zero[0].abs() < 1.0e-12 && (zero[1] - 1.0).abs() < 1.0e-12);
+    assert!(circle_arc(&circle, at(1.0), at(1.0)).is_none());
+}
+#[test]
 fn numerical_0922b_sphere_rejects_offset_circle() {
     let mut out = sphere_fixture(
         Point3::new(10., 0., 0.),

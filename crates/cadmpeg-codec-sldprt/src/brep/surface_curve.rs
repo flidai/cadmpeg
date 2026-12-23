@@ -30,6 +30,9 @@ const FIT_TOLERANCE_MM: f64 = 1.0e-7;
 /// The largest distance that is accepted between a curve on a B-spline surface, cone, sphere, or
 /// torus and its cubic representation, a tenth of the session precision.
 const FITTED_TOLERANCE_MM: f64 = 1.0e-6;
+/// The largest distance by which a parameter curve leaves the knot range of its surface, as a part
+/// of that range.
+const KNOT_ROUNDING: f64 = 1.0e-6;
 /// The cubic error bound needs the parameter curve's derivatives through the
 /// third, and that its fourth derivative is zero.
 const MAX_DEGREE: usize = 3;
@@ -421,6 +424,22 @@ fn fitted_curve(
         ) => 1.0,
         _ => return Ok(None),
     };
+    // The curve can leave the knot range of the surface by a rounding error. The kernel then
+    // evaluates the surface at the end of its range.
+    let clamped = |value: f64, range: Option<[f64; 2]>| match range {
+        Some([low, high]) if value < low || value > high => {
+            let end = value.clamp(low, high);
+            ((value - end).abs() <= KNOT_ROUNDING * (high - low)).then_some(end)
+        }
+        _ => Some(value),
+    };
+    let ranges = match surface {
+        SurfaceGeometry::Solved(SolvedSurfaceGeometry::Nurbs(surface)) => {
+            [surface.u_knots(), surface.v_knots()]
+                .map(|knots| Some([*knots.first()?, *knots.last()?]))
+        }
+        _ => [None; 2],
+    };
     let mut knots = Vec::new();
     let mut poles = Vec::new();
     let mut segments = 0_u32;
@@ -435,8 +454,13 @@ fn fitted_curve(
         let controls = &controls[..=degree];
         let station = |at: f64| -> Result<Option<Station>, CodecError> {
             let (place, along) = span_point(controls, at);
-            let partials =
-                super::evaluation::surface_partials(ctx, surface, place.u, place.v * v_scale)?;
+            let (Some(u), Some(v)) = (
+                clamped(place.u, ranges[0]),
+                clamped(place.v * v_scale, ranges[1]),
+            ) else {
+                return Ok(None);
+            };
+            let partials = super::evaluation::surface_partials(ctx, surface, u, v)?;
             Ok(partials.map(|partials| {
                 let partials = partials.into_raw();
                 let tangent = partials.du.scale(along.u) + partials.dv.scale(along.v * v_scale);

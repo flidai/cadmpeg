@@ -93,30 +93,6 @@ impl CarrierIndex {
         self.curves.get(&attr)
     }
 
-    pub(super) fn surface_kind(&self, attr: u16) -> String {
-        if let Some(c) = self.surfaces.get(&attr) {
-            return format!("{:?}", c.geometry)
-                .chars()
-                .skip(7)
-                .take(10)
-                .collect();
-        }
-        if let Some(o) = self.offsets.get(&attr) {
-            return format!(
-                "offset({} {})",
-                o.distance.get(),
-                self.surface_kind(o.support)
-            );
-        }
-        if self.blends.contains_key(&attr) {
-            return "blend".into();
-        }
-        if self.sweeps.contains_key(&attr) {
-            return "sweep".into();
-        }
-        "absent".into()
-    }
-
     pub(super) fn curve_attrs(
         &self,
         ctx: &DecodeContext<'_>,

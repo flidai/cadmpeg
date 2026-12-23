@@ -21,6 +21,7 @@ use cadmpeg_ir::math::{Point2, Point3, Vector3};
 use super::blend::{BlendCarrier, BlendSupportRef};
 use super::evaluation;
 use super::index::CarrierIndex;
+use super::sweep::{self, SweepCarrier, SweepKind};
 
 /// The largest distance between the fitted surface and the ball envelope.
 const FIT_TOLERANCE_MM: f64 = 1.0e-4;
@@ -31,6 +32,8 @@ const AGREEMENT_MM: f64 = 1.0e-3;
 const CONVERGED_MM: f64 = 1.0e-9;
 const MAX_NEWTON_STEPS: usize = 16;
 const MAX_NEAREST_STEPS: usize = 64;
+/// The longest step along the spine, in units of the longest correction of a station.
+const STRIDE: f64 = 8.0;
 const MAX_STATIONS: usize = 600;
 const MAX_ROUNDS: usize = 8;
 /// A blend can rest on a blend. Deeper chains are left opaque.
@@ -45,7 +48,9 @@ const WORK: &str = "fit SLDPRT rolling-ball blend";
 /// A surface that the ball touches.
 enum Support<'a> {
     Surface {
-        geometry: &'a SurfaceGeometry,
+        geometry: Geometry<'a>,
+        /// The ball touches a torus across its axis, where the tube is wider than its circle.
+        across: bool,
         /// The last contact in the parameters of a B-spline surface.
         seed: Cell<Option<Point2>>,
     },
@@ -55,6 +60,20 @@ enum Support<'a> {
         distance: f64,
     },
     Ball(Box<RollingBall<'a>>),
+}
+
+enum Geometry<'a> {
+    Carrier(&'a SurfaceGeometry),
+    Solved(Box<SurfaceGeometry>),
+}
+
+impl Geometry<'_> {
+    fn get(&self) -> &SurfaceGeometry {
+        match self {
+            Self::Carrier(geometry) => geometry,
+            Self::Solved(geometry) => geometry,
+        }
+    }
 }
 
 /// The nearest point of a support and the unit normal of the support there.
@@ -74,28 +93,42 @@ struct Station {
     direction: Vector3,
 }
 
+impl Station {
+    fn runs_out(&self) -> bool {
+        self.contact[0].point.distance(self.contact[1].point) <= AGREEMENT_MM
+    }
+}
+
 /// The spine of a blend and the supports that define it.
 pub(super) struct RollingBall<'a> {
     radius: f64,
     supports: [Support<'a>; 2],
     stations: Vec<Station>,
     closed: bool,
-    pub(super) why: Cell<&'static str>,
 }
 
 /// One row of homogeneous poles across the blend.
 type Section = [[f64; 4]; 3];
 
 impl<'a> Support<'a> {
-    /// The surface `attr`, when the ball of `radius` at `centre` touches it.
+    fn on(geometry: Geometry<'a>, across: bool) -> Self {
+        Self::Surface {
+            geometry,
+            across,
+            seed: Cell::new(None),
+        }
+    }
+
+    /// The surface `attr`, when the ball of `radius` touches it at the middle one of `centres`.
     fn resolve(
         ctx: &DecodeContext<'_>,
         carriers: &'a CarrierIndex,
         attr: u16,
-        centre: Point3,
+        centres: &[Point3],
         radius: f64,
         depth: usize,
     ) -> Result<Option<Self>, CodecError> {
+        let centre = centres[centres.len() / 2];
         let touches = |support: &Self| -> Result<bool, CodecError> {
             Ok(support.contact(ctx, centre)?.is_some_and(|contact| {
                 (contact.point.distance(centre) - radius).abs() <= AGREEMENT_MM
@@ -105,10 +138,19 @@ impl<'a> Support<'a> {
             return Ok(None);
         }
         if let Some(carrier) = carriers.surface(attr) {
-            let support = Self::Surface {
-                geometry: &carrier.geometry,
-                seed: Cell::new(None),
+            for across in [false, true] {
+                let support = Self::on(Geometry::Carrier(&carrier.geometry), across);
+                if touches(&support)? {
+                    return Ok(Some(support));
+                }
+            }
+            return Ok(None);
+        }
+        if let Some(sweep) = carriers.sweep(attr) {
+            let Some(surface) = swept_support(ctx, carriers, sweep, centres, radius)? else {
+                return Ok(None);
             };
+            let support = Self::on(surface, false);
             return Ok(touches(&support)?.then_some(support));
         }
         if let Some(offset) = carriers.offset(attr) {
@@ -120,10 +162,7 @@ impl<'a> Support<'a> {
             let mut found = None;
             for distance in [offset.distance.get(), -offset.distance.get()] {
                 let support = Self::Offset {
-                    base: Box::new(Self::Surface {
-                        geometry: &carrier.geometry,
-                        seed: Cell::new(None),
-                    }),
+                    base: Box::new(Self::on(Geometry::Carrier(&carrier.geometry), false)),
                     distance,
                 };
                 if touches(&support)? && found.replace(support).is_some() {
@@ -167,11 +206,15 @@ impl<'a> Support<'a> {
     ) -> Result<Option<Contact>, CodecError> {
         ctx.charge_work(1, WORK)?;
         match self {
-            Self::Surface { geometry, seed } => match geometry {
+            Self::Surface {
+                geometry,
+                across,
+                seed,
+            } => match geometry.get() {
                 SurfaceGeometry::Solved(SolvedSurfaceGeometry::Nurbs(_)) => {
-                    bspline_contact(ctx, geometry, centre, seed)
+                    bspline_contact(ctx, geometry.get(), centre, seed)
                 }
-                SurfaceGeometry::Solved(solved) => Ok(analytic_contact(solved, centre)),
+                SurfaceGeometry::Solved(solved) => Ok(analytic_contact(solved, centre, *across)),
                 SurfaceGeometry::Procedural { .. } => Ok(None),
             },
             Self::Offset { base, distance } => Ok(base.contact(ctx, centre)?.map(|foot| Contact {
@@ -189,7 +232,70 @@ impl<'a> Support<'a> {
     }
 }
 
-fn analytic_contact(surface: &SolvedSurfaceGeometry, centre: Point3) -> Option<Contact> {
+/// The nearest point of a solved surface to `point`, and the unit normal of the surface there.
+pub(super) fn foot(
+    ctx: &DecodeContext<'_>,
+    geometry: &SurfaceGeometry,
+    point: Point3,
+) -> Result<Option<(Point3, Vector3)>, CodecError> {
+    let support = Support::on(Geometry::Carrier(geometry), false);
+    Ok(support
+        .contact(ctx, point)?
+        .map(|contact| (contact.point, contact.normal)))
+}
+
+/// The solved surface of a swept or spun support, as far as a ball of `radius` near `centres` can
+/// touch it.
+fn swept_support(
+    ctx: &DecodeContext<'_>,
+    carriers: &CarrierIndex,
+    sweep: &SweepCarrier,
+    centres: &[Point3],
+    radius: f64,
+) -> Result<Option<Geometry<'static>>, CodecError> {
+    let Some(profile) = carriers.curve(sweep.profile_attr) else {
+        return Ok(None);
+    };
+    let mut low = centres[0];
+    let mut high = low;
+    for centre in centres {
+        low = Point3::new(
+            low.x.min(centre.x),
+            low.y.min(centre.y),
+            low.z.min(centre.z),
+        );
+        high = Point3::new(
+            high.x.max(centre.x),
+            high.y.max(centre.y),
+            high.z.max(centre.z),
+        );
+    }
+    let reach = 2.0 * (low.distance(high) + radius);
+    let around = [low, high].map(|point| {
+        [[reach; 3], [-reach; 3]]
+            .map(|[x, y, z]| Point3::new(point.x + x, point.y + y, point.z + z))
+    });
+    let mut corners = around.as_flattened().to_vec();
+    if let SweepKind::Swept { direction } = &sweep.kind {
+        corners.push(low.translated(*direction.as_raw(), -reach));
+        corners.push(high.translated(*direction.as_raw(), reach));
+    }
+    let record = "the support of a rolling-ball blend";
+    let mut refusal = crate::lane_refusal::LaneRefusals::new();
+    let geometry = &profile.carrier().geometry;
+    let surface = sweep::solved(ctx, sweep, geometry, &corners, &record, &mut refusal)?;
+    Ok(surface.map(|surface| {
+        Geometry::Solved(Box::new(SurfaceGeometry::Solved(
+            SolvedSurfaceGeometry::Nurbs(surface),
+        )))
+    }))
+}
+
+fn analytic_contact(
+    surface: &SolvedSurfaceGeometry,
+    centre: Point3,
+    across: bool,
+) -> Option<Contact> {
     let on_round = |middle: Point3, radius: f64| {
         let normal = centre.vector_from(middle).unit()?;
         Some(Contact {
@@ -239,8 +345,9 @@ fn analytic_contact(surface: &SolvedSurfaceGeometry, centre: Point3) -> Option<C
             let axis = *torus.frame().axis().as_raw();
             let offset = centre.vector_from(middle);
             let radial = offset + axis.scale(-offset.dot(axis));
+            let side = if across { -1.0 } else { 1.0 };
             on_round(
-                middle.translated(radial.unit()?, torus.major_radius().get()),
+                middle.translated(radial.unit()?, side * torus.major_radius().get()),
                 torus.minor_radius().get().abs(),
             )
         }
@@ -408,8 +515,7 @@ impl<'a> RollingBall<'a> {
         let Some(points) = spine_points(ctx, carriers, spine, near)? else {
             return Ok(None);
         };
-        let middle = points[points.len() / 2];
-        let side = |attr| Support::resolve(ctx, carriers, attr, middle, radius, depth);
+        let side = |attr| Support::resolve(ctx, carriers, attr, &points, radius, depth);
         let (Some(first), Some(second)) = (side(supports[0])?, side(supports[1])?) else {
             return Ok(None);
         };
@@ -420,7 +526,6 @@ impl<'a> RollingBall<'a> {
             supports: [first, second],
             stations: Vec::new(),
             closed,
-            why: Cell::new(""),
         };
         for index in 0..points.len() {
             let from = points[index.saturating_sub(1)];
@@ -428,7 +533,12 @@ impl<'a> RollingBall<'a> {
             let Some(along) = to.vector_from(from).unit() else {
                 return Ok(None);
             };
-            let Some(station) = ball.station(ctx, points[index], along)? else {
+            let at_end = !closed && (index == 0 || index + 1 == points.len());
+            let station = match ball.station(ctx, points[index], along)? {
+                None if at_end => ball.runout(ctx, points[index], along)?,
+                station => station,
+            };
+            let Some(station) = station else {
                 return Ok(None);
             };
             if station.centre.distance(points[index]) > AGREEMENT_MM {
@@ -441,7 +551,48 @@ impl<'a> RollingBall<'a> {
             let last = ball.stations.len() - 1;
             ball.stations[last] = ball.stations[0];
         }
+        ball.align_ends();
         Ok(Some(ball))
+    }
+
+    /// The end of a blend whose supports are tangent there: its cross-section is one point.
+    fn runout(
+        &self,
+        ctx: &DecodeContext<'_>,
+        centre: Point3,
+        along: Vector3,
+    ) -> Result<Option<Station>, CodecError> {
+        let (Some(first), Some(second)) = (
+            self.supports[0].contact(ctx, centre)?,
+            self.supports[1].contact(ctx, centre)?,
+        ) else {
+            return Ok(None);
+        };
+        let touches = [first, second].iter().all(|contact| {
+            (contact.point.distance(centre) - self.radius).abs() <= FIT_TOLERANCE_MM
+        });
+        Ok(
+            (touches && first.point.distance(second.point) <= AGREEMENT_MM).then_some(Station {
+                centre,
+                contact: [first; 2],
+                direction: along,
+            }),
+        )
+    }
+
+    /// Give a run-out the direction of the station beside it.
+    fn align_ends(&mut self) {
+        let last = self.stations.len() - 1;
+        if last < 2 {
+            return;
+        }
+        for (end, inner) in [(0, 1), (last, last - 1)] {
+            let beside = self.stations[inner].direction;
+            let station = &mut self.stations[end];
+            if station.runs_out() && station.direction.dot(beside) < 0.0 {
+                station.direction = station.direction.scale(-1.0);
+            }
+        }
     }
 
     /// The ball centre in the plane through `start` across `along`.
@@ -514,13 +665,27 @@ impl<'a> RollingBall<'a> {
         for _ in 0..MAX_NEAREST_STEPS {
             let along = station.direction;
             let step = point.vector_from(station.centre).dot(along);
-            if step.abs() <= 10.0 * CONVERGED_MM {
+            // No other station can be solved next to a run-out.
+            let near = if station.runs_out() {
+                FIT_TOLERANCE_MM
+            } else {
+                10.0 * CONVERGED_MM
+            };
+            if step.abs() <= near {
                 return Ok(Some(station));
             }
-            let start = station
-                .centre
-                .translated(along, step.clamp(-self.reach(), self.reach()));
-            let Some(next) = self.station(ctx, start, along)? else {
+            let mut step = step.clamp(-STRIDE * self.reach(), STRIDE * self.reach());
+            let mut next = None;
+            while next.is_none() && step.abs() > near {
+                // A long step can leave the spine. The correction of a station is bounded.
+                let start = station.centre.translated(along, step);
+                next = match self.station(ctx, start, along)? {
+                    None => self.runout(ctx, start, along)?,
+                    next => next,
+                };
+                step *= 0.25;
+            }
+            let Some(next) = next else {
                 return Ok(None);
             };
             station = next;
@@ -579,64 +744,13 @@ impl<'a> RollingBall<'a> {
         Ok(true)
     }
 
-    /// Signed area of a polygon in (along the direction, angle from the first contact).
-    pub(super) fn debug_area(
-        &self,
-        ctx: &DecodeContext<'_>,
-        points: &[Point3],
-    ) -> Result<Option<f64>, CodecError> {
-        if points.len() < 3 {
-            return Ok(None);
-        }
-        let mut uv = Vec::new();
-        for p in points {
-            let Some(s) = self.nearest(ctx, *p)? else {
-                return Ok(None);
-            };
-            let mut best = (f64::INFINITY, 0.0);
-            let mut acc = 0.0;
-            for i in 0..self.stations.len() {
-                if i > 0 {
-                    acc += self.stations[i]
-                        .centre
-                        .distance(self.stations[i - 1].centre);
-                }
-                let d = self.stations[i].centre.distance(s.centre);
-                if d < best.0 {
-                    let t = self.stations[i].direction;
-                    let j = if i == 0 { 1 } else { i };
-                    let e = self.stations[j]
-                        .centre
-                        .vector_from(self.stations[j - 1].centre)
-                        .dot(t)
-                        .signum();
-                    best = (
-                        d,
-                        acc * e + s.centre.vector_from(self.stations[i].centre).dot(t),
-                    );
-                }
-            }
-            let a = s.contact[0].point.vector_from(s.centre);
-            let q = p.vector_from(s.centre);
-            let t = s.direction;
-            let angle = a.cross(q).dot(t).atan2(a.dot(q));
-            uv.push((best.1, angle * self.radius));
-        }
-        let mut area = 0.0;
-        for i in 0..uv.len() {
-            let j = (i + 1) % uv.len();
-            area += uv[i].0 * uv[j].1 - uv[j].0 * uv[i].1;
-        }
-        Ok(Some(area * 0.5))
-    }
-
     fn section(&self, station: &Station) -> Option<Section> {
         let [a, b] = station
             .contact
             .map(|contact| contact.point.vector_from(station.centre));
         let cosine = (a.dot(b) / (self.radius * self.radius)).clamp(-1.0, 1.0);
         let weight = (0.5 * (1.0 + cosine)).sqrt();
-        if !(MIN_WEIGHT..=MAX_WEIGHT).contains(&weight) {
+        if weight < MIN_WEIGHT {
             return None;
         }
         // The tangents at the two contacts meet here.
@@ -750,7 +864,6 @@ impl<'a> RollingBall<'a> {
         boundary: &[Point3],
     ) -> Result<Option<(NurbsSurface, bool)>, CodecError> {
         if !self.cover(ctx, boundary)? {
-            self.why.set("S1");
             return Ok(None);
         }
         if self.stations.len() < 2 {
@@ -763,7 +876,6 @@ impl<'a> RollingBall<'a> {
             let mut length = 0.0;
             for (index, station) in self.stations.iter().enumerate() {
                 let Some(section) = self.section(station) else {
-                    self.why.set("S2");
                     return Ok(None);
                 };
                 sections.push(section);
@@ -776,7 +888,6 @@ impl<'a> RollingBall<'a> {
                 .windows(2)
                 .any(|pair| pair[1] - pair[0] <= AGREEMENT_MM * 0.01)
             {
-                self.why.set("S3");
                 return Ok(None);
             }
             let slopes = self.slopes(&lengths, &sections);
@@ -791,7 +902,6 @@ impl<'a> RollingBall<'a> {
                     lengths[index] - lengths[index - 1],
                 )?
                 else {
-                    self.why.set("S4");
                     return Ok(None);
                 };
                 if !close {
@@ -808,7 +918,6 @@ impl<'a> RollingBall<'a> {
                     .map(|surface| (surface, outward)));
             }
             if count + added.len() > MAX_STATIONS {
-                self.why.set("S5");
                 return Ok(None);
             }
             ctx.reserve_vec(&mut self.stations, added.len(), WORK)?;

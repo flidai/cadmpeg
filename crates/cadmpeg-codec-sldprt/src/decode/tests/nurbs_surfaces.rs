@@ -29,6 +29,7 @@ use crate::test_support::parasolid::nurbs_surface_carrier;
 use crate::test_support::parasolid::nurbs_surface_carrier_with_v_knot_storage;
 use crate::test_support::parasolid::offset_surface_carrier;
 use crate::test_support::parasolid::parasolid_with_body;
+use crate::test_support::parasolid::plane_carrier;
 use crate::test_support::parasolid::triangle_body;
 use crate::test_support::parasolid::u16_array;
 use crate::test_support::parasolid::untyped_triangle;
@@ -202,6 +203,41 @@ fn faces_decode_nested_offset_surface_with_hidden_support() {
     let validation = cadmpeg_ir::validate::validate_neutral(result.ir(), Vec::new())
         .expect("resource allocation did not fail");
     assert!(validation.is_ok(), "findings: {:?}", validation.findings);
+}
+
+#[test]
+fn an_offset_lies_on_the_side_of_its_face() {
+    use cadmpeg_ir::geometry::ProceduralSurfaceDefinition;
+
+    // The face is in the plane z = 0, below or above its support.
+    for (height, expected) in [(-0.002, 2.0), (0.002, -2.0)] {
+        let mut body = triangle_body();
+        let bridge = body
+            .windows(2)
+            .position(|window| window == [0x00, 0x0e])
+            .expect("bridge");
+        body[bridge + 26..bridge + 28].copy_from_slice(&180u16.to_be_bytes());
+        body.extend(offset_surface_carrier(180, 181, 0.002));
+        body.extend(plane_carrier(
+            181,
+            [0.0, 0.0, height],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+        ));
+        let result = SldprtCodec
+            .decode(
+                &mut Cursor::new(sldprt_with_body(&body)),
+                &DecodeOptions::default(),
+            )
+            .unwrap();
+        let [surface] = result.ir().model.procedural_surfaces.as_slice() else {
+            panic!("one offset");
+        };
+        let ProceduralSurfaceDefinition::Offset(payload) = surface.definition() else {
+            panic!("offset definition");
+        };
+        assert!((payload.distance().get() - expected).abs() < 1.0e-12);
+    }
 }
 
 #[test]

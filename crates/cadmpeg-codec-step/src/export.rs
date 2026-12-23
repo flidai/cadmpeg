@@ -2870,6 +2870,31 @@ impl<'a> Builder<'a> {
             .is_some_and(|surface| surface.reversed_chart)
     }
 
+    /// Whether a B-spline surface has an inner knot at which its derivative can jump.
+    fn surface_has_crease(&self, surface_id: &str) -> bool {
+        let surface = self.surfaces.get(surface_id).copied();
+        let Some(SolvedSurfaceGeometry::Nurbs(surface)) =
+            surface.and_then(|surface| surface.geometry.solved())
+        else {
+            return false;
+        };
+        [
+            (surface.u_degree(), surface.u_knots()),
+            (surface.v_degree(), surface.v_knots()),
+        ]
+        .into_iter()
+        .any(|(degree, knots)| {
+            let knots = knots.as_slice();
+            let ends = [knots.first(), knots.last()];
+            usize::try_from(degree).is_ok_and(|degree| {
+                degree > 0
+                    && knots
+                        .windows(degree)
+                        .any(|run| run.first() == run.last() && !ends.contains(&run.first()))
+            })
+        })
+    }
+
     fn emit_procedural_surface(
         &mut self,
         solved: Option<&'a SolvedSurfaceGeometry>,
@@ -2927,9 +2952,11 @@ impl<'a> Builder<'a> {
                 }
             }
             // The offset of a source that states the support's own chart: a native sense or an
-            // extension of the support is not in the STEP entity.
+            // extension of the support is not in the STEP entity. A STEP reader rejects the whole
+            // file when the support has a knot of full multiplicity.
             ProceduralSurfaceDefinition::Offset(payload)
-                if payload.u_sense().is_none()
+                if !self.surface_has_crease(payload.support().as_str())
+                    && payload.u_sense().is_none()
                     && payload.v_sense().is_none()
                     && !payload.linear_support_extension()
                     && matches!(

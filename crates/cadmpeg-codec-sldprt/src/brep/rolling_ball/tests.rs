@@ -9,8 +9,8 @@ use crate::brep::evaluation::{nurbs_curve_point, nurbs_surface_partials};
 use crate::brep::index::{scan_carriers, CarrierIndex};
 use crate::brep::CurveMarkers;
 use crate::test_support::parasolid::{
-    blend_surface_carrier, circle_carrier, cylinder_carrier, line_carrier, offset_surface_carrier,
-    plane_carrier,
+    blend_surface_carrier, circle_carrier, cylinder_carrier, ellipse_carrier, line_carrier,
+    offset_surface_carrier, plane_carrier,
 };
 
 const X: [f64; 3] = [1.0, 0.0, 0.0];
@@ -56,7 +56,11 @@ fn check(fit: &(NurbsSurface, bool), radius: f64, centre: impl Fn(Point3) -> Poi
             .into_raw();
             let gap = partials.point.vector_from(centre(partials.point));
             assert!((gap.norm() - radius).abs() <= 2.0 * FIT_TOLERANCE_MM);
-            assert_eq!(partials.du.cross(partials.dv).dot(gap) > 0.0, *outward);
+            // Where a blend runs out its cross-section is one point, without a normal.
+            let normal = partials.du.cross(partials.dv);
+            if normal.norm() > 1.0e-6 {
+                assert_eq!(normal.dot(gap) > 0.0, *outward);
+            }
         }
     }
 }
@@ -180,4 +184,47 @@ fn a_cross_section_is_the_arc_between_its_ends() {
     }
     // The second end belongs to another place of the spine.
     assert!(arc([ends[0], Point3::new(0.0, 6.0, 0.0)], [0.0, 1.0]).is_none());
+}
+
+#[test]
+fn a_blend_can_run_out_where_its_supports_are_tangent() {
+    // Two cylinders of radius 5 mm along x and y touch the plane z = 5 mm from below in one
+    // point. The centres of a ball of 1 mm on both are an ellipse in the plane x = y.
+    let mut bytes = cylinder_carrier(10, [0.0; 3], X, 0.005, [0.0, 1.0, 0.0]);
+    bytes.extend(cylinder_carrier(11, [0.0; 3], [0.0, 1.0, 0.0], 0.005, X));
+    let spine = |angle: f64| {
+        let along = 6.0 * angle.sin();
+        Point3::new(along, along, 6.0 * angle.cos())
+    };
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    bytes.extend(ellipse_carrier(
+        20,
+        [0.0; 3],
+        [half, -half, 0.0],
+        [half, half, 0.0],
+        0.006 * std::f64::consts::SQRT_2,
+        0.006,
+    ));
+    bytes.extend(blend_surface_carrier(30, [10, 11], 20, 0.001));
+    let end = spine(0.8);
+    let boundary = [
+        Point3::new(end.x, end.y * 5.0 / 6.0, end.z * 5.0 / 6.0),
+        Point3::new(0.0, 0.0, 5.0),
+        Point3::new(end.x * 5.0 / 6.0, end.y, end.z * 5.0 / 6.0),
+    ];
+    let fit = fitted(&bytes, 30, &boundary).expect("blend surface");
+    check(&fit, 1.0, |point| {
+        // The nearest point of the ellipse, by bisection of the derivative of the distance.
+        let (mut low, mut high) = (-0.2, 1.2);
+        for _ in 0..60 {
+            let middle = 0.5 * (low + high);
+            let tangent = spine(middle + 1.0e-6).vector_from(spine(middle - 1.0e-6));
+            if point.vector_from(spine(middle)).dot(tangent) > 0.0 {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        spine(low)
+    });
 }

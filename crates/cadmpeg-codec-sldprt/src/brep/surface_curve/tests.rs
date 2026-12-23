@@ -253,3 +253,23 @@ fn a_parameter_curve_on_another_surface_follows_the_surface() {
         }
     }
 }
+
+#[test]
+fn a_parameter_curve_can_leave_the_knot_range_only_by_rounding() {
+    let spans = |end: f64| {
+        let mut bytes = nurbs_surface_carrier(30, 50, 1);
+        bytes.extend(surface_curve(1, NULL_TOLERANCE));
+        bytes.extend(parameter_curve(
+            2,
+            &[0.5, 0.0, 0.5, end],
+            &[2, 2],
+            &[0.0, 1.0],
+        ));
+        decoded(&bytes)
+    };
+    let inside = spans(1.0).expect("surface curve");
+    let beyond = spans(1.0 + 1.0e-9).expect("surface curve");
+    let last = |curve: &NurbsCurve| curve.control_points().last().expect("pole").get();
+    assert!(last(&inside).distance(last(&beyond)) < 1.0e-9);
+    assert!(spans(1.001).is_none());
+}

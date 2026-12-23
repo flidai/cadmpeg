@@ -43,6 +43,7 @@ use super::evaluation::{
 };
 use super::index::{scan_carriers, scan_carriers_with, CarrierIndex, IndexedCurve};
 use super::offset::OffsetCarrier;
+use super::offset_side;
 use super::rolling_ball::RollingBall;
 use super::sweep::{self, SweepKind};
 use super::topology;
@@ -60,8 +61,7 @@ const EPS_RADIUS_ABSOLUTE: f64 = 1.0e-6;
 const EPS_RADIUS_RELATIVE: f64 = 1.0e-9;
 const EPS_NURBS_WEIGHT: f64 = 1.0e-12;
 const EPS_POINT_DISTANCE: f64 = 1.0e-12;
-const EPS_SWEEP_EXTENT_ABSOLUTE_MM: f64 = 1.0e-6;
-const EPS_SWEEP_EXTENT_RELATIVE: f64 = 1.0e-3;
+const MAX_BLEND_STARTS: usize = 4;
 
 /// Decoded B-rep arenas, provenance, and transfer statistics.
 #[derive(Default)]
@@ -948,99 +948,43 @@ fn resolve_sweep_surface(
         "sldprt sweep construction at byte {} for surface attr {}",
         construction.offset, face.surface_attr
     );
-    let Some(curve) = sweep::profile_nurbs(ctx, &profile.carrier().geometry, &record, refusal)?
-    else {
-        return Ok(None);
-    };
     let profile_derived = matches!(profile, IndexedCurve::Derived(_));
-    match &construction.kind {
-        SweepKind::Spun { base, axis } => Ok(sweep::spun_nurbs(
-            ctx, &curve, *base, *axis, &record, refusal,
-        )?
-        .map(|surface| SweepSurfaceResolution {
-            geometry: SolvedSurfaceGeometry::Nurbs(surface),
-            offset: construction.offset,
-            tag: "00_44",
-            exactness: profile_derived.then_some(Exactness::Derived),
-            record_reversed: construction.record_reversed,
-        })),
-        SweepKind::Swept { direction } => {
-            let unit_direction = *direction;
-            let direction = direction.as_raw();
-            // Ruling extent: face vertex travel bracketed by the profile poles'
-            // own travel along the sweep direction, in millimetres.
-            let project = |p: &cadmpeg_ir::math::Point3| {
-                p.x * direction.x + p.y * direction.y + p.z * direction.z
-            };
-            let mut point_lo = f64::INFINITY;
-            let mut point_hi = f64::NEG_INFINITY;
-            for (_, ring) in &face.loops {
-                for ce_attr in ring {
-                    let Some(vuse) = tables.coedges().get(ce_attr).map(|ce| ce.refs[4]) else {
-                        continue;
-                    };
-                    let Some(coordinates) = tables
-                        .vertex_uses()
-                        .get(&vuse)
-                        .map(|vu| vu.refs[4])
-                        .and_then(|pa| tables.points().get(&pa))
-                        .map(|p| p.xyz_m)
-                    else {
-                        continue;
-                    };
-                    let travel = coordinates[0] * LEN_TO_MM * direction.x
-                        + coordinates[1] * LEN_TO_MM * direction.y
-                        + coordinates[2] * LEN_TO_MM * direction.z;
-                    point_lo = point_lo.min(travel);
-                    point_hi = point_hi.max(travel);
-                }
-            }
-            if point_lo > point_hi {
-                return Ok(None);
-            }
-            let mut pole_lo = f64::INFINITY;
-            let mut pole_hi = f64::NEG_INFINITY;
-            for index in 0..curve.pole_count() {
-                let point = match curve.pole_rows() {
-                    cadmpeg_ir::geometry::nurbs::NurbsPoles3::Polynomial { points } => {
-                        points[index].get()
-                    }
-                    cadmpeg_ir::geometry::nurbs::NurbsPoles3::Rational { points } => {
-                        points[index].point.get()
-                    }
-                };
-                let travel = project(&point);
-                pole_lo = pole_lo.min(travel);
-                pole_hi = pole_hi.max(travel);
-            }
-            let v_start = point_lo - pole_hi;
-            let v_end = point_hi - pole_lo;
-            // Two independently derived pads on the same swept extent: an
-            // absolute one in millimetres and one relative to the travel the
-            // poles and points state. The extent must clear both, so the
-            // looser is the pad.
-            let pad = looser_tolerance(
-                EPS_SWEEP_EXTENT_ABSOLUTE_MM,
-                (v_end - v_start) * EPS_SWEEP_EXTENT_RELATIVE,
-            );
-            Ok(sweep::swept_nurbs(
-                ctx,
-                &curve,
-                unit_direction,
-                v_start - pad,
-                v_end + pad,
-                &record,
-                refusal,
-            )?
-            .map(|surface| SweepSurfaceResolution {
-                geometry: SolvedSurfaceGeometry::Nurbs(surface),
-                offset: construction.offset,
-                tag: "00_43",
-                exactness: Some(Exactness::Derived),
-                record_reversed: construction.record_reversed,
-            }))
+    // The face vertices, whose travel along a sweep direction bounds the ruling.
+    let mut vertices = Vec::new();
+    for ce_attr in face.loops.iter().flat_map(|(_, ring)| ring) {
+        let point = tables
+            .coedges()
+            .get(ce_attr)
+            .and_then(|coedge| tables.vertex_uses().get(&coedge.refs[4]))
+            .and_then(|vertex| tables.points().get(&vertex.refs[4]));
+        if let Some(point) = point {
+            ctx.push_vec(
+                &mut vertices,
+                cadmpeg_ir::math::Point3::new(
+                    point.xyz_m[0] * LEN_TO_MM,
+                    point.xyz_m[1] * LEN_TO_MM,
+                    point.xyz_m[2] * LEN_TO_MM,
+                ),
+                "collect swept face vertices",
+            )?;
         }
     }
+    let swept = matches!(construction.kind, SweepKind::Swept { .. });
+    Ok(sweep::solved(
+        ctx,
+        construction,
+        &profile.carrier().geometry,
+        &vertices,
+        &record,
+        refusal,
+    )?
+    .map(|surface| SweepSurfaceResolution {
+        geometry: SolvedSurfaceGeometry::Nurbs(surface),
+        offset: construction.offset,
+        tag: if swept { "00_43" } else { "00_44" },
+        exactness: (swept || profile_derived).then_some(Exactness::Derived),
+        record_reversed: construction.record_reversed,
+    }))
 }
 
 fn id_hidden_support_surface(attr: u16) -> SurfaceId {
@@ -1604,6 +1548,42 @@ fn edge_end_vuse(canonical: u16, ring_end: u16, coedges: &HashMap<u16, topology:
         return ring_end;
     }
     twin_record.refs[4]
+}
+
+/// The solved surface of the rolling-ball blend that carries `face`, and whether its normal points
+/// away from the ball centre.
+fn fit_face_blend(
+    ctx: &DecodeContext<'_>,
+    carriers: &CarrierIndex,
+    tables: &topology::Tables,
+    face: &WalkedFace,
+    edge_ends: &HashMap<u16, [cadmpeg_ir::math::Point3; 2]>,
+) -> Result<Option<(cadmpeg_ir::geometry::nurbs::NurbsSurface, bool)>, cadmpeg_core::CodecError> {
+    // The sense of a face on a record with the other marker is not proven.
+    let blend = carriers
+        .blend(face.surface_attr)
+        .filter(|blend| blend.marker == b'+');
+    let Some(blend) = blend else {
+        return Ok(None);
+    };
+    let mut boundary = Vec::new();
+    for coedge in face.loops.iter().flat_map(|(_, ring)| ring) {
+        let ends = tables
+            .coedges()
+            .get(coedge)
+            .and_then(|coedge| edge_ends.get(&coedge.refs[6]));
+        if let Some(ends) = ends {
+            ctx.reserve_vec(&mut boundary, 2, "collect Parasolid blend face vertices")?;
+            boundary.extend_from_slice(ends);
+        }
+    }
+    // An analytic spine is followed from a vertex, which must not be where the blend runs out.
+    for near in boundary.iter().step_by(2).take(MAX_BLEND_STARTS) {
+        if let Some(mut ball) = RollingBall::resolve(ctx, carriers, blend, *near, 0)? {
+            return ball.surface(ctx, &boundary);
+        }
+    }
+    Ok(None)
 }
 
 fn surface_sense(sense: Sense, orientation_reversed: bool) -> Sense {
@@ -3321,89 +3301,10 @@ fn decode_graph(
                     }
                     Ok(Some((blend, first_attr, second_attr)))
                 })()?;
-                let mut fitted_blend = None;
-                if let Some(blend) = carriers.blend(f.surface_attr) {
-                    let mut boundary = Vec::new();
-                    let mut dbg = Vec::new();
-                    for (_, ring) in &f.loops {
-                        dbg.clear();
-                        for coedge in ring {
-                            let Some(coedge) = t.coedges().get(coedge) else {
-                                continue;
-                            };
-                            if let Some(ends) = edge_endpoint_positions.get(&coedge.refs[6]) {
-                                ctx.reserve_vec(&mut boundary, 2, "collect blend face vertices")?;
-                                boundary.extend_from_slice(ends);
-                            }
-                            if let Some(p) = t
-                                .vertex_uses()
-                                .get(&coedge.refs[4])
-                                .and_then(|v| t.points().get(&v.refs[4]))
-                            {
-                                dbg.push(cadmpeg_ir::math::Point3::new(
-                                    p.xyz_m[0] * LEN_TO_MM,
-                                    p.xyz_m[1] * LEN_TO_MM,
-                                    p.xyz_m[2] * LEN_TO_MM,
-                                ));
-                            }
-                        }
-                    }
-                    let near = boundary
-                        .first()
-                        .copied()
-                        .unwrap_or(cadmpeg_ir::math::Point3::new(0.0, 0.0, 0.0));
-                    match RollingBall::resolve(ctx, carriers, blend, near, 0)? {
-                        Some(mut ball) => {
-                            let area = ball.debug_area(ctx, &dbg)?;
-                            fitted_blend = ball.surface(ctx, &boundary)?;
-                            eprintln!(
-                                "BLEND|{}|{}|r{}|{:?}|marker {}|face {:?}|loops {}|area {:?}|{:?}",
-                                f.bridge_attr,
-                                if fitted_blend.is_some() {
-                                    "fit"
-                                } else {
-                                    "nofit"
-                                },
-                                blend.signed_radius,
-                                blend.reversed,
-                                char::from(blend.marker),
-                                f.sense,
-                                f.loops.len(),
-                                area,
-                                ball.why.get()
-                            );
-                        }
-                        None => eprintln!(
-                            "BLEND|{}|unresolved|spine {:?}|{:?}",
-                            f.bridge_attr,
-                            carriers
-                                .curve(blend.spine)
-                                .map(|c| match &c.carrier().geometry {
-                                    CurveGeometry::Solved(SolvedCurveGeometry::Nurbs(n)) =>
-                                        format!("nurbs{} {}", n.degree(), n.pole_count()),
-                                    CurveGeometry::Solved(g) =>
-                                        format!("{g:?}").chars().take(12).collect(),
-                                    _ => "?".into(),
-                                }),
-                            blend.supports.map(|x| match x {
-                                BlendSupportRef::Surface(a) => (a, 0, carriers.surface_kind(a)),
-                                BlendSupportRef::Pair(a) => (
-                                    a,
-                                    1,
-                                    carriers.blend_support_pair(a).map_or("nopair".into(), |p| p
-                                        .supports
-                                        .map(|q| carriers.surface_kind(q))
-                                        .join("+"))
-                                ),
-                            })
-                        ),
-                    }
-                } else {
-                    eprintln!(
-                        "BLEND|{}|noblend|{}",
-                        f.bridge_attr,
-                        carriers.surface_kind(f.surface_attr)
-                    );
+                let mut fitted_blend =
+                    fit_face_blend(ctx, carriers, t, f, &edge_endpoint_positions)?;
+                if let Some((_, outward)) = &fitted_blend {
+                    surface_orientation_reversed = !*outward;
                 }
                 let resolved_blend = if let Some((blend, first_attr, second_attr)) = blend_attrs {
                     if let Some(first) = ensure_surface_support(
@@ -3691,6 +3592,7 @@ fn decode_graph(
     }
     synthesize_cylinder_seams(ctx, &mut out, &mut annotations, &source_stream)?;
     synthesize_sphere_seams(ctx, &mut out, &mut annotations, &source_stream)?;
+    offset_side::follow_support_normals(ctx, &mut out)?;
     if derives_pcurves(hosted) {
         derive_planar_pcurves(ctx, &mut out, &mut annotations, &source_stream)?;
         derive_cylindrical_pcurves(ctx, &mut out, &mut annotations, &source_stream)?;
@@ -5497,6 +5399,31 @@ fn meridian_line(
     near
 }
 
+/// The parameters of the arc from `start` to `end` in the direction of a circle, the first in the
+/// turn from zero. An edge without a stored range is this arc. Absent when the arc is closed.
+fn circle_arc(
+    circle: &cadmpeg_ir::geometry::analytic::CircleCurve,
+    start: cadmpeg_ir::math::Point3,
+    end: cadmpeg_ir::math::Point3,
+) -> Option<[f64; 2]> {
+    use std::f64::consts::TAU;
+    let first = *circle.frame().reference().as_raw();
+    let second = *circle.frame().binormal().as_raw();
+    let angle = |point: cadmpeg_ir::math::Point3| {
+        let radial = point.vector_from(circle.center().get());
+        radial.dot(second).atan2(radial.dot(first))
+    };
+    // A start one rounding error before the zero of the circle is at the zero.
+    let from = angle(start).rem_euclid(TAU);
+    let from = if TAU - from < EPS_AXIS_ALIGNMENT {
+        from - TAU
+    } else {
+        from
+    };
+    let sweep = (angle(end) - from).rem_euclid(TAU);
+    (sweep > EPS_AXIS_ALIGNMENT && TAU - sweep > EPS_AXIS_ALIGNMENT).then_some([from, from + sweep])
+}
+
 fn derive_spherical_pcurves(
     ctx: &DecodeContext<'_>,
     out: &mut Brep,
@@ -5522,6 +5449,19 @@ fn derive_spherical_pcurves(
     let curves = ctx.collect_hash_map(
         out.curves.iter().map(|curve| (&curve.id, curve)),
         "index Parasolid pcurve curves",
+    )?;
+    let point_positions = ctx.collect_hash_map(
+        out.points
+            .iter()
+            .map(|point| (&point.id, point.position().get())),
+        "index Parasolid pcurve points",
+    )?;
+    let vertex_points = ctx.collect_hash_map(
+        out.vertices.iter().filter_map(|vertex| {
+            let position = point_positions.get(&vertex.point)?;
+            Some((&vertex.id, *position))
+        }),
+        "index Parasolid pcurve vertices",
     )?;
     let mut derived = Vec::new();
     for coedge in &out.coedges {
@@ -5606,7 +5546,13 @@ fn derive_spherical_pcurves(
             meridian_line(
                 longitude,
                 phase,
-                edge.param_range().map(cadmpeg_ir::units::FiniteVector::get),
+                edge.param_range()
+                    .map(cadmpeg_ir::units::FiniteVector::get)
+                    .or_else(|| {
+                        let [start, end] = [&edge.start, &edge.end]
+                            .map(|vertex| vertex_points.get(vertex).copied());
+                        circle_arc(circle_curve, start?, end?)
+                    }),
             )
         } else {
             continue;

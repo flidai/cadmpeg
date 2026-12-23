@@ -1733,11 +1733,11 @@ fn offset_surface_text(v_sense: Option<i64>) -> String {
 fn an_offset_surface_without_native_senses_is_written() {
     let text = offset_surface_text(None);
     assert!(text.contains("OFFSET_SURFACE"));
-    assert_eq!(text.matches("=ADVANCED_FACE(").count(), 6);
+    assert_eq!(text.matches("ADVANCED_FACE(").count(), 6);
     // STEP cannot state a native parameter sense.
     let text = offset_surface_text(Some(1));
     assert!(!text.contains("OFFSET_SURFACE"));
-    assert_eq!(text.matches("=ADVANCED_FACE(").count(), 5);
+    assert_eq!(text.matches("ADVANCED_FACE(").count(), 5);
 }
 
 /// A similarity transform, which the writer carries as a `SURFACE_REPLICA`.

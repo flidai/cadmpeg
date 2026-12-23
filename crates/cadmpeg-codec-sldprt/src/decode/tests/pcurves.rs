@@ -425,7 +425,7 @@ fn a_sphere_seam_stands_between_the_edges_that_meet_in_the_pole() {
     };
     let result = decode(1.0);
     let model = &result.ir().model;
-    let edge = |id| {
+    let edge = |id: &cadmpeg_ir::ids::CoedgeId| {
         let coedge = model.coedges.iter().find(|coedge| coedge.id == *id);
         model
             .edges
