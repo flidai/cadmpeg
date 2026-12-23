@@ -154,10 +154,11 @@ fn random_and_degenerate_knots_give_the_values_of_the_exact_evaluator() {
                 .map(|_| (0..counts[1]).map(|_| value(numbers.next())).collect())
                 .collect()
         };
-        let [x, y, z] = [(); 3].map(|()| grid(&|at| far + 100.0 * at));
+        let lanes = [(); 3].map(|()| grid(&|at| far + 100.0 * at));
         let weights = rational.then(|| grid(&|at| 0.2 + at));
-        let poles = x.iter().zip(&y).zip(&z).map(|((x, y), z)| {
-            let row = x.iter().zip(y).zip(z);
+        let poles = lanes[0].iter().zip(&lanes[1]).zip(&lanes[2]);
+        let poles = poles.map(|((xs, ys), zs)| {
+            let row = xs.iter().zip(ys).zip(zs);
             row.map(|((x, y), z)| Point3::new(*x, *y, *z)).collect()
         });
         let surface = NurbsSurface::from_lanes(
