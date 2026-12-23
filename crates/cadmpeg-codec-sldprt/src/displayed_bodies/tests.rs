@@ -7,7 +7,7 @@ use cadmpeg_test_support::service_decode_context;
 
 /// One table per face of a cube with this low corner and edge length, facing outward, or inward
 /// for a cavity.
-fn cube(low: f64, edge: f64, inward: bool) -> Vec<Tessellation> {
+pub(crate) fn cube(low: f64, edge: f64, inward: bool) -> Vec<Tessellation> {
     let corner = |index: usize| {
         let lane = |bit: usize| low + if index >> bit & 1 == 1 { edge } else { 0.0 };
         FinitePoint3::new(Point3::new(lane(0), lane(1), lane(2))).expect("finite corner")

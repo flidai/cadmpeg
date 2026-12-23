@@ -101,4 +101,4 @@ fn root(parents: &mut [usize], mut vertex: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

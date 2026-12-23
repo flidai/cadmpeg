@@ -98,22 +98,6 @@ pub(super) fn surface_partials(
     )?)
 }
 
-pub(super) fn surface_second_partials(
-    ctx: &DecodeContext<'_>,
-    surface: &cadmpeg_ir::geometry::SurfaceGeometry,
-    u: f64,
-    v: f64,
-) -> Result<
-    Option<
-        cadmpeg_ir::eval::SurfaceSecondPartials<FinitePoint3, cadmpeg_ir::features::FiniteVector3>,
-    >,
-    CodecError,
-> {
-    Ok(cadmpeg_ir::eval::finite_or_refusal(
-        cadmpeg_ir::eval::surface_second_partials(ctx, surface, u, v),
-    )?)
-}
-
 pub(super) fn charge_nurbs_isocurve_comparison(
     ctx: &DecodeContext<'_>,
     surface: &cadmpeg_ir::geometry::nurbs::NurbsSurface,

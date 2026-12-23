@@ -7,6 +7,7 @@ use std::io::Cursor;
 use cadmpeg_ir::codec::{Codec, DecodeOptions};
 use cadmpeg_ir::report::loss::LossTaxonomy;
 
+use crate::loss::SldprtLossCode;
 use crate::test_support::container::sldprt_with_body;
 use crate::test_support::parasolid::bridge_owned;
 use crate::test_support::parasolid::entity51;
@@ -119,6 +120,31 @@ fn typed_body_kind_is_preserved() {
         result.ir().model.bodies[0].kind,
         cadmpeg_ir::topology::BodyKind::Sheet
     );
+    assert!(result
+        .report()
+        .losses
+        .iter()
+        .any(|loss| loss.code == SldprtLossCode::TopologySheetBody.kind()));
+}
+
+#[test]
+fn a_displayed_body_without_a_shell_is_reported() {
+    let ctx = cadmpeg_test_support::service_decode_context();
+    let mut ir = cadmpeg_ir::CadIr::empty();
+    let missing = SldprtLossCode::TopologyDisplayedBodyMissing.kind();
+    let losses = |ir: &cadmpeg_ir::CadIr| {
+        let mut report = super::empty_report(true);
+        crate::decode::append_tessellation_losses(&ctx, ir, &mut report).unwrap();
+        report.losses
+    };
+    assert!(losses(&ir).iter().all(|loss| loss.code != missing));
+    ir.model.tessellations = crate::displayed_bodies::tests::cube(0.0, 10.0, false);
+    let found = losses(&ir)
+        .into_iter()
+        .filter(|loss| loss.code == missing)
+        .collect::<Vec<_>>();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].severity, cadmpeg_ir::report::Severity::Error);
 }
 
 #[test]

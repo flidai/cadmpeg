@@ -21,6 +21,7 @@ use cadmpeg_ir::math::{Point2, Point3, Vector3};
 use super::blend::{BlendCarrier, BlendSupportRef};
 use super::evaluation;
 use super::index::CarrierIndex;
+use super::surface_jet;
 use super::sweep::{self, SweepCarrier, SweepKind};
 
 /// The largest distance between the fitted surface and the ball envelope.
@@ -462,13 +463,13 @@ fn bspline_contact(
     };
     let mut found = None;
     if let Some(last) = seed.get() {
-        found = normal_foot(ctx, geometry, centre, last)?.filter(|foot| foot.minimum);
+        found = normal_foot(ctx, surface, centre, last)?.filter(|foot| foot.minimum);
     }
     if found.is_none() {
         let start =
             evaluation::nurbs_surface_parameter_near_point(ctx, surface, centre, seed.get())?;
         if let Some(start) = start {
-            found = normal_foot(ctx, geometry, centre, start.get())?;
+            found = normal_foot(ctx, surface, centre, start.get())?;
         }
     }
     let Some(foot) = found else {
@@ -492,17 +493,16 @@ struct Foot {
 /// Newton steps on the condition that the line to `centre` is normal to the surface.
 fn normal_foot(
     ctx: &DecodeContext<'_>,
-    geometry: &SurfaceGeometry,
+    surface: &NurbsSurface,
     centre: Point3,
     start: Point2,
 ) -> Result<Option<Foot>, CodecError> {
     let mut at = start;
     let mut best: Option<Foot> = None;
     for _ in 0..MAX_NEWTON_STEPS {
-        let Some(partials) = evaluation::surface_second_partials(ctx, geometry, at.u, at.v)? else {
+        let Some(partials) = surface_jet::second_partials(ctx, surface, at.u, at.v)? else {
             break;
         };
-        let partials = partials.into_raw();
         let nearer = best.as_ref().is_none_or(|best| {
             partials.point.distance(centre) <= best.point.distance(centre) + CONVERGED_MM
         });

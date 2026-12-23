@@ -460,12 +460,17 @@ fn fitted_curve(
             ) else {
                 return Ok(None);
             };
+            let station = |point: Point3, du: Vector3, dv: Vector3| {
+                (at, point, du.scale(along.u) + dv.scale(along.v * v_scale))
+            };
+            if let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Nurbs(surface)) = surface {
+                let partials = super::surface_jet::second_partials(ctx, surface, u, v)?;
+                return Ok(partials.map(|at| station(at.point, at.du, at.dv)));
+            }
             let partials = super::evaluation::surface_partials(ctx, surface, u, v)?;
-            Ok(partials.map(|partials| {
-                let partials = partials.into_raw();
-                let tangent = partials.du.scale(along.u) + partials.dv.scale(along.v * v_scale);
-                (at, partials.point, tangent)
-            }))
+            Ok(partials
+                .map(cadmpeg_ir::eval::SurfacePartials::into_raw)
+                .map(|at| station(at.point, at.du, at.dv)))
         };
         let (Some(mut from), Some(last)) = (station(0.0)?, station(1.0)?) else {
             return Ok(None);

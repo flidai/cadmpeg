@@ -51,6 +51,7 @@ mod rolling_ball;
 pub(crate) mod spline;
 mod subset;
 mod surface_curve;
+mod surface_jet;
 mod sweep;
 pub(crate) mod topology;
 mod typed;
