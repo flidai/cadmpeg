@@ -23,6 +23,22 @@ impl IndexedCurve {
             Self::Derived(intersection) => &intersection.carrier,
         }
     }
+
+    fn carrier_mut(&mut self) -> &mut CurveCarrier {
+        match self {
+            Self::Exact(carrier) => carrier,
+            Self::Derived(intersection) => &mut intersection.carrier,
+        }
+    }
+
+    /// The support-UV rows belong to the chart points of the curve and turn with them.
+    fn reverse_support_uv(&mut self) {
+        if let Self::Derived(intersection) = self {
+            for row in intersection.support_data.support_uv.iter_mut().flatten() {
+                row.reverse();
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -251,21 +267,29 @@ impl CarrierIndex {
         markers: super::CurveMarkers,
     ) -> Result<Self, cadmpeg_core::CodecError> {
         for curve in self.curves.values_mut() {
-            match curve {
-                IndexedCurve::Exact(carrier) => {
-                    carrier.orient_to_edge(ctx, markers)?;
-                }
-                IndexedCurve::Derived(intersection) => {
-                    if intersection.carrier.orient_to_edge(ctx, markers)? {
-                        // The support-UV rows belong to the chart points.
-                        for row in intersection.support_data.support_uv.iter_mut().flatten() {
-                            row.reverse();
-                        }
-                    }
-                }
+            if curve.carrier_mut().orient_to_edge(ctx, markers)? {
+                curve.reverse_support_uv();
             }
         }
         Ok(self)
+    }
+
+    /// Reverse the parameter direction of one curve that its marker describes.
+    ///
+    /// The curve of a tolerant edge belongs to a coedge, and its marker describes the direction of
+    /// that coedge. [`Self::into_edge_oriented`] applies the marker as for an edge, so the curve of
+    /// a reversed coedge has to be turned once more.
+    pub(super) fn turn_curve(
+        &mut self,
+        ctx: &DecodeContext<'_>,
+        attr: u16,
+    ) -> Result<(), cadmpeg_core::CodecError> {
+        if let Some(curve) = self.curves.get_mut(&attr) {
+            if curve.carrier().marker.is_some() && curve.carrier_mut().turn(ctx)? {
+                curve.reverse_support_uv();
+            }
+        }
+        Ok(())
     }
 }
 

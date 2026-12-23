@@ -2444,6 +2444,7 @@ fn decode_graph(
             coedge_counts.insert(coedge.refs[6], 1);
         }
     }
+    let mut turned_curves = HashSet::new();
     for (edge_attr, incidences) in edge_incidence {
         ctx.charge_work(1, "resolve Parasolid edge incidences")?;
         let canonical =
@@ -2515,12 +2516,30 @@ fn decode_graph(
         if curve_attr <= 1 {
             // A tolerant edge states no support curve. Its coedges carry the
             // curve in the eighth reference cell.
-            curve_attr = incidences
-                .iter()
-                .filter_map(|(coedge_attr, _, _)| t.coedges().get(coedge_attr))
-                .map(|coedge| coedge.refs[7])
-                .find(|curve| *curve > 1 && carriers.curve(*curve).is_some())
-                .unwrap_or(curve_attr);
+            // The marker of such a curve describes the direction of its coedge, so the curve of
+            // a forward coedge goes first.
+            let stated = |sense: Sense| {
+                incidences
+                    .iter()
+                    .filter_map(|(coedge_attr, _, _)| t.coedges().get(coedge_attr))
+                    .filter(|coedge| coedge.sense == sense)
+                    .map(|coedge| coedge.refs[7])
+                    .find(|curve| *curve > 1 && carriers.curve(*curve).is_some())
+            };
+            if let Some(curve) = stated(Sense::Forward) {
+                curve_attr = curve;
+            } else if let Some(curve) = stated(Sense::Reversed) {
+                curve_attr = curve;
+                if hosting.markers == CurveMarkers::SolidWorks
+                    && ctx.insert_hash_set(
+                        &mut turned_curves,
+                        curve,
+                        "track curves of reversed Parasolid coedges",
+                    )?
+                {
+                    carriers.turn_curve(ctx, curve)?;
+                }
+            }
         }
         ctx.admit_hash_map_entry(&mut edge_ends, &edge_attr, "index Parasolid edge endpoints")?;
         // The edge of a reversed sole coedge starts where that coedge ends.

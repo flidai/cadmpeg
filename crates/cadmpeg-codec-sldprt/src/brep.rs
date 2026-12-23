@@ -244,6 +244,12 @@ impl CurveCarrier {
         if (marker == against_edge) == descending {
             return Ok(false);
         }
+        self.turn(ctx)
+    }
+
+    /// Reverse the parameter direction of the geometry and its parameter range. Returns whether
+    /// the geometry has a direction.
+    fn turn(&mut self, ctx: &DecodeContext<'_>) -> Result<bool, cadmpeg_core::CodecError> {
         let CurveGeometry::Solved(solved) = &mut self.geometry else {
             return Ok(false);
         };
