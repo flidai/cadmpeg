@@ -94,6 +94,10 @@ pub(crate) enum SldprtLossCode {
     AppearanceAssignmentUnresolved,
     /// `DisplayLists` tessellation does not resolve to its B-rep face owners.
     TessellationFaceOwnershipUnresolved,
+    /// The display mesh shows more closed bodies than the B-rep has shells.
+    TopologyDisplayedBodyMissing,
+    /// A body record states a sheet body, which encloses no volume.
+    TopologySheetBody,
     /// No body record was available; a body hierarchy was derived.
     TopologyBodyHierarchyDerived,
     /// One face owner has multiple non-equivalent face-use bridges.
@@ -189,6 +193,8 @@ impl SldprtLossCode {
         Self::AppearanceFaceColorUnresolved,
         Self::AppearanceAssignmentUnresolved,
         Self::TessellationFaceOwnershipUnresolved,
+        Self::TopologyDisplayedBodyMissing,
+        Self::TopologySheetBody,
         Self::TopologyBodyHierarchyDerived,
         Self::TopologyFaceOwnerAmbiguous,
         Self::TopologyFaceUnclaimed,
@@ -252,6 +258,8 @@ impl SldprtLossCode {
             Self::AppearanceFaceColorUnresolved => "appearance.face-color-unresolved",
             Self::AppearanceAssignmentUnresolved => "appearance.assignment-unresolved",
             Self::TessellationFaceOwnershipUnresolved => "tessellation.face-ownership-unresolved",
+            Self::TopologyDisplayedBodyMissing => "topology.displayed-body-missing",
+            Self::TopologySheetBody => "topology.sheet-body",
             Self::TopologyBodyHierarchyDerived => "topology.body-hierarchy-derived",
             Self::TopologyFaceOwnerAmbiguous => "topology.face-owner-ambiguous",
             Self::TopologyFaceUnclaimed => "topology.face-unclaimed",
@@ -291,7 +299,10 @@ impl SldprtLossCode {
             Self::GeometryParasolidNotTransferred
             | Self::TopologyGraphNotTransferred
             | Self::SourcePreservedImageUnavailable => Severity::Blocking,
-            Self::ContainerNoParasolidStream => Severity::Error,
+            Self::ContainerNoParasolidStream | Self::TopologyDisplayedBodyMissing => {
+                Severity::Error
+            }
+            Self::TopologySheetBody => Severity::Info,
             Self::ConfigActiveIdentityUnresolved
             | Self::ConfigActivePartitionMismatch
             | Self::ConfigInferredWithoutNative
@@ -361,9 +372,10 @@ impl SldprtLossCode {
             Self::TopologyBodyHierarchyDerived | Self::TopologyFaceOwnerAmbiguous => {
                 LossTaxonomy::TopologyGaugeSubstituted
             }
-            Self::TopologyFaceUnclaimed | Self::TopologyBoundaryUnresolved => {
-                LossTaxonomy::TopologyNotTransferred
-            }
+            Self::TopologyFaceUnclaimed
+            | Self::TopologyBoundaryUnresolved
+            | Self::TopologyDisplayedBodyMissing => LossTaxonomy::TopologyNotTransferred,
+            Self::TopologySheetBody => LossTaxonomy::DecodeDiagnostic,
             Self::TopologyPcurveCarrierOffSurface => LossTaxonomy::PcurveOmitted,
             Self::TopologyGraphNotTransferred => LossTaxonomy::TopologyNotTransferred,
             Self::GeometryFaceSupportSurfaceUntyped
@@ -554,6 +566,8 @@ mod tests {
                 "appearance.face-color-unresolved",
                 "appearance.assignment-unresolved",
                 "tessellation.face-ownership-unresolved",
+                "topology.displayed-body-missing",
+                "topology.sheet-body",
                 "topology.body-hierarchy-derived",
                 "topology.face-owner-ambiguous",
                 "topology.face-unclaimed",

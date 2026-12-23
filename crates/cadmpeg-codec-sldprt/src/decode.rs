@@ -205,6 +205,19 @@ fn append_tessellation_losses(
                 "{unresolved} DisplayLists tessellation table(s) do not resolve to B-rep face ownership. Geometry and native channels are retained without fabricating body or face references."
             )))?;
     }
+    let shells = ir
+        .model
+        .shells
+        .iter()
+        .filter(|shell| !shell.faces().is_empty())
+        .count();
+    let displayed = crate::displayed_bodies::closed_components(ctx, &ir.model.tessellations)?;
+    if displayed > shells {
+        push_report_loss(ctx, report, SldprtLossCode::TopologyDisplayedBodyMissing.note(format!(
+                "The display mesh shows {displayed} closed bodies and the B-rep has {shells} shell(s): at least {} displayed body/bodies are not in the model.",
+                displayed - shells
+            )))?;
+    }
     Ok(())
 }
 
@@ -4130,6 +4143,18 @@ pub(crate) fn brep_losses(
             s.skipped_edges_several_forward,
             s.faces_without_loops,
             s.skipped_edges_off_ring
+        )));
+    }
+    let sheets = decoded
+        .bodies
+        .iter()
+        .filter(|body| body.kind == cadmpeg_ir::topology::BodyKind::Sheet)
+        .count();
+    if sheets > 0 {
+        ctx.reserve_vec(&mut losses, 1, "append SLDPRT geometry loss")?;
+        losses.push(SldprtLossCode::TopologySheetBody.note(format!(
+            "{sheets} of {} body/bodies are sheet bodies by their native record. A sheet body encloses no volume; its faces are surfaces, not a solid that failed.",
+            decoded.bodies.len()
         )));
     }
     if s.synthetic_body_grouping {

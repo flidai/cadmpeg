@@ -113,7 +113,13 @@ pub(super) fn face_surface(
 ) -> Result<Option<(NurbsSurface, bool)>, CodecError> {
     within_work(ctx, carriers, Reach::Whole, |bounds| {
         // An analytic spine is followed from a vertex, which must not be where the blend runs out.
-        for near in boundary.iter().step_by(2).take(MAX_BLEND_STARTS) {
+        // A stored spine is solved whole, the same way from every vertex.
+        let starts = if stored_spine(carriers, blend.spine) {
+            1
+        } else {
+            MAX_BLEND_STARTS
+        };
+        for near in boundary.iter().step_by(2).take(starts) {
             if let Some(mut ball) = RollingBall::resolve(ctx, carriers, blend, *near, bounds)? {
                 return ball.surface(ctx, boundary);
             }
@@ -535,6 +541,16 @@ fn normal_foot(
     Ok(best)
 }
 
+/// Whether the points of a spine are those of its record, whatever part of it is asked for.
+fn stored_spine(carriers: &CarrierIndex, attr: u16) -> bool {
+    carriers.curve(attr).is_some_and(|curve| {
+        matches!(
+            curve.carrier().geometry,
+            CurveGeometry::Solved(SolvedCurveGeometry::Nurbs(_))
+        )
+    })
+}
+
 /// Points of a spine: the chart of an intersection curve, or two points of an analytic curve next
 /// to `near`.
 fn spine_points(
@@ -816,13 +832,24 @@ impl<'a> RollingBall<'a> {
         point: Point3,
     ) -> Result<Option<Station>, CodecError> {
         ctx.charge_work(u64_from_index(self.stations.len()), WORK)?;
-        let Some(mut station) = self.stations.iter().copied().min_by(|left, right| {
+        let near = self.stations.iter().copied().min_by(|left, right| {
             left.centre
                 .distance(point)
                 .total_cmp(&right.centre.distance(point))
-        }) else {
-            return Ok(None);
-        };
+        });
+        match near {
+            Some(near) => self.follow(ctx, near, point),
+            None => Ok(None),
+        }
+    }
+
+    /// The station whose centre is nearest to `point`, by steps along the spine from `station`.
+    fn follow(
+        &self,
+        ctx: &DecodeContext<'_>,
+        mut station: Station,
+        point: Point3,
+    ) -> Result<Option<Station>, CodecError> {
         for _ in 0..MAX_NEAREST_STEPS {
             if ctx.work_remaining() <= self.floor {
                 return Ok(None);
@@ -866,7 +893,12 @@ impl<'a> RollingBall<'a> {
     ) -> Result<Option<Station>, CodecError> {
         Ok(self
             .nearest(ctx, point)?
-            .filter(|station| (station.centre.distance(point) - self.radius).abs() <= tolerance))
+            .filter(|station| self.is_at(station, point, tolerance)))
+    }
+
+    /// Whether `point` is on the ball of `station`.
+    fn is_at(&self, station: &Station, point: Point3, tolerance: f64) -> bool {
+        (station.centre.distance(point) - self.radius).abs() <= tolerance
     }
 
     /// Lengthen the spine so that it covers `points`, which are on the blend.
@@ -1005,16 +1037,21 @@ impl<'a> RollingBall<'a> {
         let Some(station) = self.nearest(ctx, across[1])? else {
             return Ok(None);
         };
-        let mut close = true;
-        for point in across {
-            close &= self.holds(ctx, point, FIT_TOLERANCE_MM)?.is_some();
+        // The first point that is off decides.
+        if !self.is_at(&station, across[1], FIT_TOLERANCE_MM) {
+            return Ok(Some((false, station)));
         }
         for (support, point) in self.supports.iter().zip([across[0], across[2]]) {
-            close &= support
-                .contact(ctx, point)?
-                .is_some_and(|foot| foot.point.distance(point) <= FIT_TOLERANCE_MM);
+            let foot = support.contact(ctx, point)?;
+            if foot.is_none_or(|foot| foot.point.distance(point) > FIT_TOLERANCE_MM) {
+                return Ok(Some((false, station)));
+            }
+            let beside = self.follow(ctx, station, point)?;
+            if beside.is_none_or(|beside| !self.is_at(&beside, point, FIT_TOLERANCE_MM)) {
+                return Ok(Some((false, station)));
+            }
         }
-        Ok(Some((close, station)))
+        Ok(Some((true, station)))
     }
 
     /// The B-spline surface of the blend. Its first parameter is the length along the spine and
@@ -1033,6 +1070,9 @@ impl<'a> RollingBall<'a> {
         if self.stations.len() < 2 {
             return Ok(None);
         }
+        // Whether the span that ends at a station is known to be on the envelope.
+        let mut settled = ctx.collection_vec(self.stations.len(), WORK)?;
+        settled.resize(self.stations.len(), false);
         for _ in 0..MAX_ROUNDS {
             let count = self.stations.len();
             let mut sections = ctx.collection_vec(count, WORK)?;
@@ -1057,6 +1097,9 @@ impl<'a> RollingBall<'a> {
             let slopes = self.slopes(&lengths, &sections);
             let mut added = Vec::new();
             for index in 1..count {
+                if settled[index] {
+                    continue;
+                }
                 let Some((close, station)) = self.check_middle(
                     ctx,
                     [
@@ -1068,6 +1111,7 @@ impl<'a> RollingBall<'a> {
                 else {
                     return Ok(None);
                 };
+                settled[index] = close;
                 if !close {
                     ctx.push_vec(&mut added, (index, station), WORK)?;
                 }
@@ -1085,8 +1129,21 @@ impl<'a> RollingBall<'a> {
                 return Ok(None);
             }
             ctx.reserve_vec(&mut self.stations, added.len(), WORK)?;
+            ctx.reserve_vec(&mut settled, added.len(), WORK)?;
             for (index, station) in added.into_iter().rev() {
+                // The slopes at the ends of the two spans beside this one change with it.
+                for beside in [index - 1, index + 1] {
+                    if let Some(span) = settled.get_mut(beside) {
+                        *span = false;
+                    }
+                }
                 self.stations.insert(index, station);
+                settled.insert(index, false);
+            }
+            if self.closed {
+                let last = settled.len() - 1;
+                let both = settled[1] && settled[last];
+                (settled[1], settled[last]) = (both, both);
             }
         }
         Ok(None)
