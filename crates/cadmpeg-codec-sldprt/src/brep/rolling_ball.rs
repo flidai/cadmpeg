@@ -112,16 +112,6 @@ pub(super) fn face_surface(
     boundary: &[Point3],
 ) -> Result<Option<(NurbsSurface, bool)>, CodecError> {
     within_work(ctx, carriers, Reach::Whole, |bounds| {
-        if boundary.is_empty() {
-            // The edges of a blend around a closed spine can be without vertices. Of an analytic
-            // spine only a part would be known.
-            let near = Point3::new(0.0, 0.0, 0.0);
-            let ball = RollingBall::resolve(ctx, carriers, blend, near, bounds)?;
-            return match ball {
-                Some(mut ball) if ball.closed => ball.surface(ctx, boundary),
-                _ => Ok(None),
-            };
-        }
         // An analytic spine is followed from a vertex, which must not be where the blend runs out.
         for near in boundary.iter().step_by(2).take(MAX_BLEND_STARTS) {
             if let Some(mut ball) = RollingBall::resolve(ctx, carriers, blend, *near, bounds)? {

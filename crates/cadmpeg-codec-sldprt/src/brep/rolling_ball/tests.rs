@@ -253,32 +253,3 @@ fn a_spine_can_have_hundreds_of_points() {
     let fit = fitted(&bytes, 30, &boundary).expect("blend surface");
     check(&fit, 1.0, |point| Point3::new(point.x, 1.0, 1.0));
 }
-
-#[test]
-fn a_blend_without_vertices_needs_a_closed_stored_spine() {
-    let mut bytes = plane_carrier(10, [0.0; 3], [0.0, 0.0, 1.0], X);
-    bytes.extend(cylinder_carrier(12, [0.0; 3], [0.0, 0.0, 1.0], 0.005));
-    bytes.extend(circle_carrier(
-        20,
-        [0.0, 0.0, 0.001],
-        [0.0, 0.0, 1.0],
-        0.006,
-    ));
-    let places: Vec<f64> = (0..=60).map(f64::from).collect();
-    let poles: Vec<f64> = places
-        .iter()
-        .flat_map(|place| {
-            let angle = place % 60.0 * std::f64::consts::TAU / 60.0;
-            [0.006 * angle.cos(), 0.006 * angle.sin(), 0.001]
-        })
-        .collect();
-    bytes.extend(polyline_carrier(21, 60, &poles, &places));
-    bytes.extend(blend_surface_carrier(30, [12, 10], 20, 0.001));
-    bytes.extend(blend_surface_carrier(31, [12, 10], 21, 0.001));
-    assert!(fitted(&bytes, 30, &[]).is_none());
-    let fit = fitted(&bytes, 31, &[]).expect("blend surface");
-    check(&fit, 1.0, |point| {
-        let ring = point.x.hypot(point.y);
-        Point3::new(6.0 * point.x / ring, 6.0 * point.y / ring, 1.0)
-    });
-}
