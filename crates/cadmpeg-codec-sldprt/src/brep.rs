@@ -46,6 +46,7 @@ pub(crate) mod evaluation;
 mod index;
 mod intersection;
 mod offset;
+mod rolling_ball;
 pub(crate) mod spline;
 mod subset;
 mod surface_curve;

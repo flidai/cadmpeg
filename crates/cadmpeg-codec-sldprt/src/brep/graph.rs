@@ -43,6 +43,7 @@ use super::evaluation::{
 };
 use super::index::{scan_carriers, scan_carriers_with, CarrierIndex, IndexedCurve};
 use super::offset::OffsetCarrier;
+use super::rolling_ball::RollingBall;
 use super::sweep::{self, SweepKind};
 use super::topology;
 use super::typed;
@@ -3320,6 +3321,90 @@ fn decode_graph(
                     }
                     Ok(Some((blend, first_attr, second_attr)))
                 })()?;
+                let mut fitted_blend = None;
+                if let Some(blend) = carriers.blend(f.surface_attr) {
+                    let mut boundary = Vec::new();
+                    let mut dbg = Vec::new();
+                    for (_, ring) in &f.loops {
+                        dbg.clear();
+                        for coedge in ring {
+                            let Some(coedge) = t.coedges().get(coedge) else {
+                                continue;
+                            };
+                            if let Some(ends) = edge_endpoint_positions.get(&coedge.refs[6]) {
+                                ctx.reserve_vec(&mut boundary, 2, "collect blend face vertices")?;
+                                boundary.extend_from_slice(ends);
+                            }
+                            if let Some(p) = t
+                                .vertex_uses()
+                                .get(&coedge.refs[4])
+                                .and_then(|v| t.points().get(&v.refs[4]))
+                            {
+                                dbg.push(cadmpeg_ir::math::Point3::new(
+                                    p.xyz_m[0] * LEN_TO_MM,
+                                    p.xyz_m[1] * LEN_TO_MM,
+                                    p.xyz_m[2] * LEN_TO_MM,
+                                ));
+                            }
+                        }
+                    }
+                    let near = boundary
+                        .first()
+                        .copied()
+                        .unwrap_or(cadmpeg_ir::math::Point3::new(0.0, 0.0, 0.0));
+                    match RollingBall::resolve(ctx, carriers, blend, near, 0)? {
+                        Some(mut ball) => {
+                            let area = ball.debug_area(ctx, &dbg)?;
+                            fitted_blend = ball.surface(ctx, &boundary)?;
+                            eprintln!(
+                                "BLEND|{}|{}|r{}|{:?}|marker {}|face {:?}|loops {}|area {:?}|{:?}",
+                                f.bridge_attr,
+                                if fitted_blend.is_some() {
+                                    "fit"
+                                } else {
+                                    "nofit"
+                                },
+                                blend.signed_radius,
+                                blend.reversed,
+                                char::from(blend.marker),
+                                f.sense,
+                                f.loops.len(),
+                                area,
+                                ball.why.get()
+                            );
+                        }
+                        None => eprintln!(
+                            "BLEND|{}|unresolved|spine {:?}|{:?}",
+                            f.bridge_attr,
+                            carriers
+                                .curve(blend.spine)
+                                .map(|c| match &c.carrier().geometry {
+                                    CurveGeometry::Solved(SolvedCurveGeometry::Nurbs(n)) =>
+                                        format!("nurbs{} {}", n.degree(), n.pole_count()),
+                                    CurveGeometry::Solved(g) =>
+                                        format!("{g:?}").chars().take(12).collect(),
+                                    _ => "?".into(),
+                                }),
+                            blend.supports.map(|x| match x {
+                                BlendSupportRef::Surface(a) => (a, 0, carriers.surface_kind(a)),
+                                BlendSupportRef::Pair(a) => (
+                                    a,
+                                    1,
+                                    carriers.blend_support_pair(a).map_or("nopair".into(), |p| p
+                                        .supports
+                                        .map(|q| carriers.surface_kind(q))
+                                        .join("+"))
+                                ),
+                            })
+                        ),
+                    }
+                } else {
+                    eprintln!(
+                        "BLEND|{}|noblend|{}",
+                        f.bridge_attr,
+                        carriers.surface_kind(f.surface_attr)
+                    );
+                }
                 let resolved_blend = if let Some((blend, first_attr, second_attr)) = blend_attrs {
                     if let Some(first) = ensure_surface_support(
                         &mut BrepSink { ctx, out: &mut out },
@@ -3418,7 +3503,9 @@ fn decode_graph(
                     ));
                     let geometry = SurfaceGeometry::Procedural {
                         construction: procedural_id,
-                        cache: None,
+                        cache: fitted_blend
+                            .take()
+                            .map(|(surface, _)| SolvedSurfaceGeometry::Nurbs(surface)),
                     };
                     annotations.note(
                         ctx,
@@ -3473,6 +3560,27 @@ fn decode_graph(
                         id: id_surf(f.bridge_attr),
                         source_object: None,
                         geometry: SurfaceGeometry::Solved(geometry),
+                    });
+                } else if let Some((surface, _)) = fitted_blend {
+                    // The construction cannot name both supports, but the envelope is known.
+                    annotations.note(
+                        ctx,
+                        id_surf(f.bridge_attr).as_str(),
+                        &source_stream,
+                        u64_from_index(surf_off),
+                        Some("00_38"),
+                    )?;
+                    annotations.exactness(
+                        ctx,
+                        id_surf(f.bridge_attr).as_str(),
+                        Exactness::Derived,
+                    )?;
+                    admit_brep_entity(ctx)?;
+                    ctx.reserve_vec(&mut out.surfaces, 1, "collect Parasolid blend surfaces")?;
+                    out.surfaces.push(Surface {
+                        id: id_surf(f.bridge_attr),
+                        source_object: None,
+                        geometry: SurfaceGeometry::Solved(SolvedSurfaceGeometry::Nurbs(surface)),
                     });
                 } else {
                     out.stats
@@ -8196,36 +8304,34 @@ fn synthesize_sphere_seams(
                 center.y + radius * axis.y,
                 center.z + radius * axis.z,
             );
-            let pole_candidates = lp
-                .coedges()
-                .iter()
-                .filter_map(|id| coedges.get(id))
-                .filter_map(|coedge| edges.get(&coedge.edge))
-                .flat_map(|edge| [&edge.start, &edge.end])
-                .filter(|vertex| {
-                    vertex_points.get(vertex).is_some_and(|point| {
-                        let dx = point.x - seam_point.x;
-                        let dy = point.y - seam_point.y;
-                        let dz = point.z - seam_point.z;
-                        dx * dx + dy * dy + dz * dz <= EPS_POINT_DISTANCE
-                    })
-                });
-            let mut pole_vertices = Vec::new();
-            for vertex in pole_candidates {
-                ctx.reserve_vec(
-                    &mut pole_vertices,
-                    1,
-                    "collect Parasolid sphere pole vertices",
-                )?;
-                pole_vertices.push(vertex);
-            }
-            ctx.stable_sort_by(
-                &mut pole_vertices,
-                |left, right| left.as_str().cmp(right.as_str()),
-                |id| id.as_str().len(),
-                "sort Parasolid sphere pole vertices",
-            )?;
-            pole_vertices.dedup();
+            // The degenerate edge belongs between the two edges that meet in the pole. A loop
+            // that does not touch the pole is already whole.
+            let count = lp.coedges().len();
+            let ends = |index: usize| {
+                let edge = coedges
+                    .get(&lp.coedges()[index % count])
+                    .and_then(|coedge| edges.get(&coedge.edge));
+                edge.map(|edge| [&edge.start, &edge.end])
+            };
+            let at_pole = |vertex: &VertexId| {
+                vertex_points.get(vertex).is_some_and(|point| {
+                    let dx = point.x - seam_point.x;
+                    let dy = point.y - seam_point.y;
+                    let dz = point.z - seam_point.z;
+                    dx * dx + dy * dy + dz * dz <= EPS_POINT_DISTANCE
+                })
+            };
+            let pole = (0..count).find_map(|index| {
+                let (before, after) = (ends(index)?, ends(index + 1)?);
+                let vertex = before.into_iter().find(|vertex| at_pole(vertex))?;
+                after
+                    .into_iter()
+                    .any(|vertex| at_pole(vertex))
+                    .then_some((index + 1, vertex))
+            });
+            let Some((position, pole_vertex)) = pole else {
+                continue;
+            };
             let mut ring = Vec::new();
             ctx.reserve_vec(
                 &mut ring,
@@ -8242,16 +8348,12 @@ fn synthesize_sphere_seams(
             )?;
             candidates.push((
                 face_index,
-                face.id
-                    .try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?,
                 lp.id
                     .try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?,
                 ring,
                 seam_point,
-                pole_vertices
-                    .first()
-                    .map(|vertex| vertex.try_clone_for_decode(ctx, "SLDPRT sphere pole identity"))
-                    .transpose()?,
+                position,
+                pole_vertex.try_clone_for_decode(ctx, "SLDPRT sphere pole identity")?,
             ));
         }
     }
@@ -8270,7 +8372,7 @@ fn synthesize_sphere_seams(
             "index Parasolid seam coedges",
         )?;
     }
-    for (face_index, _face, loop_id, mut ring, seam_point, pole_vertex) in candidates {
+    for (face_index, loop_id, mut ring, seam_point, position, pole_vertex) in candidates {
         let Ok(degenerate) = cadmpeg_ir::geometry::analytic::DegenerateCurve::try_new(seam_point)
         else {
             continue;
@@ -8323,56 +8425,6 @@ fn synthesize_sphere_seams(
                 ))
             })
         }?;
-        let pole_vertex = match pole_vertex {
-            Some(vertex) => vertex,
-            None => {
-                let point_id = {
-                    let mut copied_storage =
-                        ctx.reserve_scoped(0, "SLDPRT temporary seam identity key")?;
-                    copied_storage.with_storage(|| {
-                        Ok::<_, cadmpeg_core::CodecError>(PointId::compose(
-                            &cadmpeg_ir::identity_namespace!("sldprt", "brep", "point"),
-                            seam_face_key
-                                .try_clone_for_decode(ctx, "SLDPRT temporary seam identity key")?,
-                        ))
-                    })
-                }?;
-                let vertex_id = {
-                    let mut copied_storage =
-                        ctx.reserve_scoped(0, "SLDPRT temporary seam identity key")?;
-                    copied_storage.with_storage(|| {
-                        Ok::<_, cadmpeg_core::CodecError>(VertexId::compose(
-                            &cadmpeg_ir::identity_namespace!("sldprt", "brep", "vertex"),
-                            seam_face_key
-                                .try_clone_for_decode(ctx, "SLDPRT temporary seam identity key")?,
-                        ))
-                    })
-                }?;
-                for id in [point_id.as_str(), vertex_id.as_str()] {
-                    annotations.note(ctx, id, source_stream, 0, Some("derived_sphere_seam"))?;
-                    annotations.exactness(ctx, id, Exactness::Derived)?;
-                }
-                admit_brep_entity(ctx)?;
-                ctx.reserve_vec(&mut out.points, 1, "collect Parasolid sphere seam points")?;
-                out.points.push(Point::new(
-                    point_id.try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?,
-                    degenerate.point(),
-                    None,
-                ));
-                admit_brep_entity(ctx)?;
-                ctx.reserve_vec(
-                    &mut out.vertices,
-                    1,
-                    "collect Parasolid sphere seam vertices",
-                )?;
-                out.vertices.push(Vertex {
-                    id: vertex_id.try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?,
-                    point: point_id,
-                    tolerance: None,
-                });
-                vertex_id
-            }
-        };
         for id in [
             curve_id.as_str(),
             edge_id.as_str(),
@@ -8415,7 +8467,10 @@ fn synthesize_sphere_seams(
             ),
         });
         ctx.reserve_vec(&mut ring, 1, "extend Parasolid sphere seam ring")?;
-        ring.push(coedge_id.try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?);
+        ring.insert(
+            position,
+            coedge_id.try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?,
+        );
         ctx.admit_hash_map_entry(
             &mut coedge_indices,
             &coedge_id,

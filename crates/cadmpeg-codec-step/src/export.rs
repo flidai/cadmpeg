@@ -2817,6 +2817,9 @@ impl<'a> Builder<'a> {
                     ProceduralSurfaceDefinition::ParallelOffset(payload) => {
                         self.surface_chart_reversed(payload.support().as_str())
                     }
+                    ProceduralSurfaceDefinition::Offset(payload) => {
+                        self.surface_chart_reversed(payload.support().as_str())
+                    }
                     // The emitted trim maps its support ranges; its own local
                     // chart remains unchanged.
                     ProceduralSurfaceDefinition::Subset(_) => false,
@@ -2922,6 +2925,29 @@ impl<'a> Builder<'a> {
                         ),
                     ))
                 }
+            }
+            // The offset of a source that states the support's own chart: a native sense or an
+            // extension of the support is not in the STEP entity.
+            ProceduralSurfaceDefinition::Offset(payload)
+                if payload.u_sense().is_none()
+                    && payload.v_sense().is_none()
+                    && !payload.linear_support_extension()
+                    && matches!(
+                        payload.extension(),
+                        cadmpeg_ir::geometry::OffsetExtension::Legacy {
+                            flags: cadmpeg_ir::geometry::LegacyExtensionFlags::Absent {},
+                            cache: None,
+                        }
+                    ) =>
+            {
+                let support = self.emit_surface(payload.support().as_str())?;
+                Some(self.emitter.emit(
+                    "OFFSET_SURFACE",
+                    &format!(
+                        "'',{support},{},.U.",
+                        self.emitter.real(payload.distance().get())
+                    ),
+                ))
             }
             ProceduralSurfaceDefinition::Subset(payload) => {
                 let support = payload.support();

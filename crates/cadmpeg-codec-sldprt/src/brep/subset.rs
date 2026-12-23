@@ -10,7 +10,7 @@ use cadmpeg_core::CodecError;
 
 use super::index::{CarrierIndex, IndexedCurve};
 use super::intersection::{IntersectionCarrier, IntersectionSupportData};
-use super::{CurveCarrier, LEN_TO_MM};
+use super::{rolling_ball, surface_curve, CurveCarrier, LEN_TO_MM};
 
 const TAG: u8 = 0x85;
 const PAYLOAD_LEN: usize = 2 + 8 * 8;
@@ -210,6 +210,7 @@ pub(super) fn scan(
         ctx.refuse_codec_limit("scan Parasolid subset curves", u64::MAX - 1, u64::MAX)
     })?;
     ctx.charge_work(scan_len, "scan Parasolid subset curves")?;
+    let sections = surface_curve::blend_sections(ctx, bytes, carriers)?;
     for off in 0..bytes.len().checked_sub(2).map_or(0, |end| end) {
         if bytes.get(off..off + 2) != Some(&[0x00, TAG]) {
             continue;
@@ -225,10 +226,6 @@ pub(super) fn scan(
         let Some(source_attr) = View::u16_be_at(bytes, marker_at + 1) else {
             continue;
         };
-        let Some(source) = carriers.curve(source_attr) else {
-            continue;
-        };
-        let geometry = &source.carrier().geometry;
         let mut values = [cadmpeg_ir::scalar::FiniteReal::ZERO; 8];
         let mut valid = true;
         for (index, value) in values.iter_mut().enumerate() {
@@ -256,6 +253,27 @@ pub(super) fn scan(
             values[5].get() * LEN_TO_MM,
         );
         let end_offset = marker_at + 1 + PAYLOAD_LEN;
+        let Some(source) = carriers.curve(source_attr) else {
+            let Some(blend) = sections.get(&source_attr) else {
+                continue;
+            };
+            let bounds = [(start, values[6].get()), (end, values[7].get())];
+            if let Some(curve) = rolling_ball::cross_section(ctx, carriers, *blend, bounds)? {
+                ctx.reserve_vec(&mut out, 1, "collect Parasolid subset curves")?;
+                out.push(IndexedCurve::Exact(CurveCarrier {
+                    marker: bytes.get(marker_at).copied(),
+                    attr,
+                    offset: off,
+                    end: end_offset,
+                    geometry: CurveGeometry::Solved(SolvedCurveGeometry::Nurbs(curve)),
+                    parameter_range: Some(cadmpeg_ir::units::FiniteVector::from([
+                        values[6], values[7],
+                    ])),
+                }));
+            }
+            continue;
+        };
+        let geometry = &source.carrier().geometry;
         if let IndexedCurve::Derived(intersection) = source {
             let bounds = [(start, values[6].get()), (end, values[7].get())];
             let Some((geometry, range)) = bounded_intersection(ctx, intersection, bounds)? else {

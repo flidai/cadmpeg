@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 use cadmpeg_ir::geometry::nurbs::NurbsCurve;
-use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+use cadmpeg_ir::geometry::{
+    CurveGeometry, SolvedCurveGeometry, SolvedSurfaceGeometry, SurfaceGeometry,
+};
 use cadmpeg_test_support::service_decode_context;
 
-use super::{FIT_TOLERANCE_MM, NULL_TOLERANCE};
+use super::{FITTED_TOLERANCE_MM, FIT_TOLERANCE_MM, NULL_TOLERANCE};
 use crate::brep::index::scan_carriers;
 use crate::brep::CurveMarkers;
-use crate::test_support::parasolid::{be16, be32, bef64, cylinder_carrier, f64_array, u16_array};
+use crate::test_support::parasolid::{
+    be16, be32, bef64, cone_carrier, cylinder_carrier, f64_array, nurbs_surface_carrier,
+    plane_carrier, sphere_carrier, torus_carrier, u16_array,
+};
 
 const RADIUS_M: f64 = 0.02;
 
@@ -195,4 +200,56 @@ fn a_parameter_curve_that_needs_too_many_segments_stays_untyped() {
     };
     assert!(spans(10).is_some());
     assert!(spans(60).is_none());
+}
+
+#[test]
+fn a_parameter_curve_on_another_surface_follows_the_surface() {
+    let up = [0.0, 0.0, 1.0];
+    let x = [1.0, 0.0, 0.0];
+    let mut cone = cone_carrier(30, [0.0; 3], up, RADIUS_M, 0.3, x);
+    cone[18] = 0x2d;
+    for (surface, tolerance) in [
+        (plane_carrier(30, [0.001, 0.0, 0.0], up, x), 1.0e-9),
+        (cone, FITTED_TOLERANCE_MM),
+        (sphere_carrier(30, [0.0; 3], RADIUS_M), FITTED_TOLERANCE_MM),
+        (
+            torus_carrier(30, [0.0; 3], up, RADIUS_M, 0.004, x),
+            FITTED_TOLERANCE_MM,
+        ),
+        (nurbs_surface_carrier(30, 50, 1), FITTED_TOLERANCE_MM),
+    ] {
+        let poles = [0.1, 0.2, 0.9, 0.3, 0.4, 0.8];
+        let mut bytes = surface;
+        bytes.extend(surface_curve(1, NULL_TOLERANCE));
+        bytes.extend(parameter_curve(2, &poles, &[3, 3], &[0.0, 1.0]));
+        let curve = decoded(&bytes).expect("surface curve");
+        let ctx = service_decode_context();
+        let carriers = scan_carriers(&ctx, &bytes, CurveMarkers::SolidWorks).expect("carrier scan");
+        let geometry = &carriers.surface(30).expect("surface").geometry;
+        // Lengths are stored in metres, angles and B-spline parameters as they are.
+        let scale = match geometry {
+            SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(_)) => [1000.0, 1000.0],
+            SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cone(_)) => [1.0, 1000.0],
+            _ => [1.0, 1.0],
+        };
+        for step in 0..=200 {
+            let t = f64::from(step) / 200.0;
+            let at = |lane: usize| {
+                let s = 1.0 - t;
+                scale[lane]
+                    * (s * s * poles[lane]
+                        + 2.0 * s * t * poles[2 + lane]
+                        + t * t * poles[4 + lane])
+            };
+            let expected = crate::brep::evaluation::surface_point(&ctx, geometry, at(0), at(1))
+                .expect("evaluation")
+                .expect("point")
+                .get();
+            let point = crate::brep::evaluation::nurbs_curve_point(&ctx, &curve, t)
+                .expect("evaluation")
+                .expect("point")
+                .get();
+            assert!(point.distance(expected) <= 1.5 * tolerance, "{geometry:?}");
+        }
+    }
 }

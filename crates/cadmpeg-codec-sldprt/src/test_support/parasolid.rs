@@ -75,7 +75,12 @@ pub(crate) fn offset_surface_carrier(attr: u16, support: u16, distance: f64) -> 
 }
 
 /// A compact type-56 constant-radius rolling-ball blend.
-fn blend_surface_carrier(attr: u16, supports: [u16; 2], spine: u16, signed_radius: f64) -> Vec<u8> {
+pub(crate) fn blend_surface_carrier(
+    attr: u16,
+    supports: [u16; 2],
+    spine: u16,
+    signed_radius: f64,
+) -> Vec<u8> {
     let mut bytes = vec![0x00, 0x38];
     be16(&mut bytes, attr);
     be32(&mut bytes, 0);
@@ -219,7 +224,7 @@ pub(crate) fn torus_carrier(
     b
 }
 
-fn sphere_carrier(attr: u16, center: [f64; 3], radius: f64) -> Vec<u8> {
+pub(crate) fn sphere_carrier(attr: u16, center: [f64; 3], radius: f64) -> Vec<u8> {
     let mut b = vec![0x00, 0x35];
     be16(&mut b, attr);
     be32(&mut b, 0);
@@ -308,6 +313,11 @@ pub(crate) fn closed_cylinder_body() -> Vec<u8> {
 }
 
 pub(crate) fn sphere_patch_body() -> Vec<u8> {
+    sphere_octant_body(1.0)
+}
+
+/// The eighth of a sphere between the axes +x, +y and `z` times +z.
+pub(crate) fn sphere_octant_body(z: f64) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend(sphere_carrier(100, [0.0, 0.0, 0.0], 1.0));
     b.extend(circle_carrier(70, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0));
@@ -326,7 +336,7 @@ pub(crate) fn sphere_patch_body() -> Vec<u8> {
     b.extend(vertex_use(52, 62));
     b.extend(world_point(60, [1.0, 0.0, 0.0]));
     b.extend(world_point(61, [0.0, 1.0, 0.0]));
-    b.extend(world_point(62, [0.0, 0.0, 1.0]));
+    b.extend(world_point(62, [0.0, 0.0, z]));
     b
 }
 

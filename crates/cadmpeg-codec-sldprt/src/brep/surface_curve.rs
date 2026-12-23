@@ -5,9 +5,11 @@
 //! B-spline in the parameters of that surface. The model-space curve is the
 //! surface evaluated along the B-spline, with the B-spline's parameter.
 
+use std::collections::HashMap;
+
 use cadmpeg_core::decode::{u64_from_index, DecodeContext, View};
 use cadmpeg_core::CodecError;
-use cadmpeg_ir::geometry::analytic::CylinderSurface;
+use cadmpeg_ir::geometry::analytic::{CylinderSurface, PlaneSurface};
 use cadmpeg_ir::geometry::nurbs::NurbsCurve;
 use cadmpeg_ir::geometry::{
     CurveGeometry, SolvedCurveGeometry, SolvedSurfaceGeometry, SurfaceGeometry,
@@ -25,6 +27,9 @@ const NULL_TOLERANCE: f64 = -31_415_800_000_000.0;
 /// The largest distance between the exact curve and its cubic representation,
 /// a hundredth of the Parasolid session precision of 1e-8 m.
 const FIT_TOLERANCE_MM: f64 = 1.0e-7;
+/// The largest distance that is accepted between a curve on a B-spline surface, cone, sphere, or
+/// torus and its cubic representation, a tenth of the session precision.
+const FITTED_TOLERANCE_MM: f64 = 1.0e-6;
 /// The cubic error bound needs the parameter curve's derivatives through the
 /// third, and that its fourth derivative is zero.
 const MAX_DEGREE: usize = 3;
@@ -69,7 +74,47 @@ fn record_at(bytes: &[u8], offset: usize) -> Option<Record> {
         })
 }
 
-/// Decode the `00 89` curves whose support is a circular cylinder.
+/// The blend of each `00 89` curve that crosses a rolling-ball blend at one place of its spine.
+///
+/// The first parameter of a blend is the parameter of its spine, and the second runs from 0 at the
+/// first support to 1 at the second. A curve whose first parameter does not change is a
+/// cross-section of the blend.
+pub(super) fn blend_sections(
+    ctx: &DecodeContext<'_>,
+    bytes: &[u8],
+    carriers: &CarrierIndex,
+) -> Result<HashMap<u16, u16>, CodecError> {
+    /// The largest change of the spine parameter, in metres or radians. The ends of the curve are
+    /// checked in space as well.
+    const SAME_PLACE: f64 = 1.0e-4;
+    ctx.charge_work(u64_from_index(bytes.len()), "scan Parasolid surface curves")?;
+    let mut out = HashMap::new();
+    let mut curves = None;
+    for offset in 0..bytes.len() {
+        let Some(found) = record_at(bytes, offset) else {
+            continue;
+        };
+        if carriers.blend(found.surface).is_none() {
+            continue;
+        }
+        let curves = match &mut curves {
+            Some(curves) => curves,
+            None => curves.insert(spline::scan_parameter_curves(ctx, bytes)?),
+        };
+        if curves.get(&found.curve).is_some_and(|curve| {
+            curve
+                .poles
+                .iter()
+                .all(|pole| (pole.u - curve.poles[0].u).abs() <= SAME_PLACE)
+        }) {
+            ctx.admit_hash_map_entry(&mut out, &found.attr, "index blend cross-sections")?;
+            out.entry(found.attr).or_insert(found.surface);
+        }
+    }
+    Ok(out)
+}
+
+/// Decode the `00 89` curves on a plane, cylinder, cone, sphere, torus, or B-spline surface.
 pub(super) fn scan(
     ctx: &DecodeContext<'_>,
     bytes: &[u8],
@@ -101,7 +146,10 @@ pub(super) fn scan(
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(cylinder)) => {
                 cylinder_curve(ctx, cylinder, curve)?
             }
-            _ => None,
+            SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(plane)) => {
+                plane_curve(ctx, plane, curve)?
+            }
+            other => fitted_curve(ctx, other, curve)?,
         };
         let Some(nurbs) = nurbs else {
             continue;
@@ -320,6 +368,157 @@ fn cylinder_curve(
     };
     ctx.push_vec(&mut knots, last, "collect Parasolid surface curve knots")?;
     Ok(NurbsCurve::from_lanes(ctx, 3, knots, poles, None, false)?.ok())
+}
+
+/// The model-space curve of a parameter curve on a plane, with the same knots.
+fn plane_curve(
+    ctx: &DecodeContext<'_>,
+    plane: &PlaneSurface,
+    curve: &ParameterCurve,
+) -> Result<Option<NurbsCurve>, CodecError> {
+    let origin = plane.origin().get();
+    let u_axis = *plane.frame().reference().as_raw();
+    let v_axis = plane.frame().axis().as_raw().cross(u_axis);
+    let Ok(degree) = u32::try_from(curve.degree) else {
+        return Ok(None);
+    };
+    let mut poles =
+        ctx.collection_vec(curve.poles.len(), "collect Parasolid surface curve poles")?;
+    poles.extend(curve.poles.iter().map(|pole| {
+        origin
+            .translated(u_axis, pole.u * LEN_TO_MM)
+            .translated(v_axis, pole.v * LEN_TO_MM)
+    }));
+    let mut knots =
+        ctx.collection_vec(curve.knots.len(), "collect Parasolid surface curve knots")?;
+    knots.extend_from_slice(&curve.knots);
+    Ok(NurbsCurve::from_lanes(ctx, degree, knots, poles, None, false)?.ok())
+}
+
+/// One end of a cubic Hermite segment: the place in its Bézier span, the curve point, and the
+/// derivative by that place.
+type Station = (f64, Point3, Vector3);
+
+/// The cubic B-spline of a parameter curve on any other surface that has a point and partial
+/// derivatives: exact in position and tangent at every segment end. A segment is halved until the
+/// points at each eighth of it are within [`FITTED_TOLERANCE_MM`] of the surface curve.
+fn fitted_curve(
+    ctx: &DecodeContext<'_>,
+    surface: &SurfaceGeometry,
+    curve: &ParameterCurve,
+) -> Result<Option<NurbsCurve>, CodecError> {
+    let degree = curve.degree;
+    if !(1..=MAX_DEGREE).contains(&degree) || curve.poles.len() <= degree {
+        return Ok(None);
+    }
+    // Lengths are stored in metres. An angle or a B-spline parameter has no unit.
+    let v_scale = match surface {
+        SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cone(_)) => LEN_TO_MM,
+        SurfaceGeometry::Solved(
+            SolvedSurfaceGeometry::Sphere(_)
+            | SolvedSurfaceGeometry::Torus(_)
+            | SolvedSurfaceGeometry::Nurbs(_),
+        ) => 1.0,
+        _ => return Ok(None),
+    };
+    let mut knots = Vec::new();
+    let mut poles = Vec::new();
+    let mut segments = 0_u32;
+    for span in degree..curve.poles.len() {
+        let (low, high) = (curve.knots[span], curve.knots[span + 1]);
+        if low >= high {
+            continue;
+        }
+        let Some(controls) = span_controls(curve, span) else {
+            return Ok(None);
+        };
+        let controls = &controls[..=degree];
+        let station = |at: f64| -> Result<Option<Station>, CodecError> {
+            let (place, along) = span_point(controls, at);
+            let partials =
+                super::evaluation::surface_partials(ctx, surface, place.u, place.v * v_scale)?;
+            Ok(partials.map(|partials| {
+                let partials = partials.into_raw();
+                let tangent = partials.du.scale(along.u) + partials.dv.scale(along.v * v_scale);
+                (at, partials.point, tangent)
+            }))
+        };
+        let (Some(mut from), Some(last)) = (station(0.0)?, station(1.0)?) else {
+            return Ok(None);
+        };
+        if poles.is_empty() {
+            ctx.reserve_vec(&mut knots, 4, "collect Parasolid surface curve knots")?;
+            knots.extend([low; 4]);
+            ctx.push_vec(&mut poles, from.1, "collect Parasolid surface curve poles")?;
+        }
+        // The ends of the segments still to do, the nearest last.
+        let mut ends = Vec::new();
+        ctx.push_vec(&mut ends, last, "fit Parasolid surface curve")?;
+        while let Some(to) = ends.last().copied() {
+            let width = to.0 - from.0;
+            let inner = [
+                from.1.translated(from.2, width / 3.0),
+                to.1.translated(to.2, -width / 3.0),
+            ];
+            let mut close = true;
+            for eighth in 1..8_u32 {
+                let t = f64::from(eighth) / 8.0;
+                let Some(exact) = station(from.0 + width * t)? else {
+                    return Ok(None);
+                };
+                if exact
+                    .1
+                    .distance(bezier_point([from.1, inner[0], inner[1], to.1], t))
+                    > FITTED_TOLERANCE_MM
+                {
+                    close = false;
+                    break;
+                }
+            }
+            if !close {
+                if segments + u64_from_index(ends.len()).try_into().unwrap_or(u32::MAX)
+                    >= MAX_SEGMENTS
+                {
+                    return Ok(None);
+                }
+                let Some(middle) = station(from.0 + 0.5 * width)? else {
+                    return Ok(None);
+                };
+                ctx.push_vec(&mut ends, middle, "fit Parasolid surface curve")?;
+                continue;
+            }
+            segments += 1;
+            ends.pop();
+            ctx.reserve_vec(&mut poles, 3, "collect Parasolid surface curve poles")?;
+            poles.extend([inner[0], inner[1], to.1]);
+            let knot = if ends.is_empty() {
+                high
+            } else {
+                low + (high - low) * to.0
+            };
+            ctx.reserve_vec(&mut knots, 3, "collect Parasolid surface curve knots")?;
+            knots.extend([knot; 3]);
+            from = to;
+        }
+    }
+    let Some(last) = knots.last().copied() else {
+        return Ok(None);
+    };
+    ctx.push_vec(&mut knots, last, "collect Parasolid surface curve knots")?;
+    Ok(NurbsCurve::from_lanes(ctx, 3, knots, poles, None, false)?.ok())
+}
+
+fn bezier_point(poles: [Point3; 4], t: f64) -> Point3 {
+    let s = 1.0 - t;
+    let weights = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+    let sum = |lane: fn(Point3) -> f64| {
+        poles
+            .iter()
+            .zip(weights)
+            .map(|(pole, weight)| weight * lane(*pole))
+            .sum::<f64>()
+    };
+    Point3::new(sum(|p| p.x), sum(|p| p.y), sum(|p| p.z))
 }
 
 #[cfg(test)]
