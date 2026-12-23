@@ -4,7 +4,7 @@ use cadmpeg_ir::geometry::nurbs::NurbsSurface;
 use cadmpeg_ir::math::Point3;
 use cadmpeg_test_support::service_decode_context;
 
-use super::{cross_section, RollingBall, AGREEMENT_MM, FIT_TOLERANCE_MM};
+use super::{cross_section, face_surface, AGREEMENT_MM, FIT_TOLERANCE_MM};
 use crate::brep::evaluation::{nurbs_curve_point, nurbs_surface_partials};
 use crate::brep::index::{scan_carriers, CarrierIndex};
 use crate::brep::CurveMarkers;
@@ -31,10 +31,7 @@ fn fitted(bytes: &[u8], attr: u16, boundary: &[Point3]) -> Option<(NurbsSurface,
     let ctx = service_decode_context();
     let carriers = carriers(&ctx, bytes);
     let blend = carriers.blend(attr).expect("blend carrier");
-    RollingBall::resolve(&ctx, &carriers, blend, boundary[0], 0)
-        .expect("blend resolution")?
-        .surface(&ctx, boundary)
-        .expect("blend surface")
+    face_surface(&ctx, &carriers, blend, boundary).expect("blend surface")
 }
 
 /// Check that every point of the surface is `radius` from the nearest centre, that the normal has
@@ -188,28 +185,28 @@ fn a_cross_section_is_the_arc_between_its_ends() {
 
 #[test]
 fn a_blend_can_run_out_where_its_supports_are_tangent() {
-    // Two cylinders of radius 5 mm along x and y touch the plane z = 5 mm from below in one
-    // point. The centres of a ball of 1 mm on both are an ellipse in the plane x = y.
-    let mut bytes = cylinder_carrier(10, [0.0; 3], X, 0.005, [0.0, 1.0, 0.0]);
-    bytes.extend(cylinder_carrier(11, [0.0; 3], [0.0, 1.0, 0.0], 0.005, X));
+    // Two cylinders of radius 5 mm along z and y touch the plane x = 5 mm from below in one
+    // point. The centres of a ball of 1 mm on both are an ellipse in the plane y = z.
+    let mut bytes = cylinder_carrier(10, [0.0; 3], [0.0, 0.0, 1.0], 0.005);
+    bytes.extend(cylinder_carrier(11, [0.0; 3], [0.0, 1.0, 0.0], 0.005));
     let spine = |angle: f64| {
         let along = 6.0 * angle.sin();
-        Point3::new(along, along, 6.0 * angle.cos())
+        Point3::new(6.0 * angle.cos(), along, along)
     };
     let half = std::f64::consts::FRAC_1_SQRT_2;
     bytes.extend(ellipse_carrier(
         20,
         [0.0; 3],
-        [half, -half, 0.0],
-        [half, half, 0.0],
+        [0.0, half, -half],
+        [0.0, half, half],
         0.006 * std::f64::consts::SQRT_2,
         0.006,
     ));
     bytes.extend(blend_surface_carrier(30, [10, 11], 20, 0.001));
     let end = spine(0.8);
     let boundary = [
-        Point3::new(end.x, end.y * 5.0 / 6.0, end.z * 5.0 / 6.0),
-        Point3::new(0.0, 0.0, 5.0),
+        Point3::new(end.x * 5.0 / 6.0, end.y * 5.0 / 6.0, end.z),
+        Point3::new(5.0, 0.0, 0.0),
         Point3::new(end.x * 5.0 / 6.0, end.y, end.z * 5.0 / 6.0),
     ];
     let fit = fitted(&bytes, 30, &boundary).expect("blend surface");
@@ -227,4 +224,20 @@ fn a_blend_can_run_out_where_its_supports_are_tangent() {
         }
         spine(low)
     });
+}
+
+#[test]
+fn a_blend_past_the_work_of_the_decode_is_left_opaque() {
+    let mut bytes = corner();
+    bytes.extend(blend_surface_carrier(30, [10, 11], 20, 0.001));
+    let boundary = [Point3::new(0.0, 1.0, 0.0), Point3::new(5.0, 0.0, 1.0)];
+    let ctx = service_decode_context();
+    let carriers = carriers(&ctx, &bytes);
+    let blend = carriers.blend(30).expect("blend carrier");
+    let fit = || face_surface(&ctx, &carriers, blend, &boundary).expect("blend surface");
+    assert!(fit().is_some());
+    assert!(carriers.blend_work.get() > 0);
+    carriers.blend_work.set(u64::MAX);
+    assert!(fit().is_none());
+    assert!(ctx.resource_refusal().is_none());
 }

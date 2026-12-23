@@ -44,7 +44,7 @@ use super::evaluation::{
 use super::index::{scan_carriers, scan_carriers_with, CarrierIndex, IndexedCurve};
 use super::offset::OffsetCarrier;
 use super::offset_side;
-use super::rolling_ball::RollingBall;
+use super::rolling_ball;
 use super::sweep::{self, SweepKind};
 use super::topology;
 use super::typed;
@@ -61,7 +61,6 @@ const EPS_RADIUS_ABSOLUTE: f64 = 1.0e-6;
 const EPS_RADIUS_RELATIVE: f64 = 1.0e-9;
 const EPS_NURBS_WEIGHT: f64 = 1.0e-12;
 const EPS_POINT_DISTANCE: f64 = 1.0e-12;
-const MAX_BLEND_STARTS: usize = 4;
 
 /// Decoded B-rep arenas, provenance, and transfer statistics.
 #[derive(Default)]
@@ -1577,13 +1576,7 @@ fn fit_face_blend(
             boundary.extend_from_slice(ends);
         }
     }
-    // An analytic spine is followed from a vertex, which must not be where the blend runs out.
-    for near in boundary.iter().step_by(2).take(MAX_BLEND_STARTS) {
-        if let Some(mut ball) = RollingBall::resolve(ctx, carriers, blend, *near, 0)? {
-            return ball.surface(ctx, &boundary);
-        }
-    }
-    Ok(None)
+    rolling_ball::face_surface(ctx, carriers, blend, &boundary)
 }
 
 fn surface_sense(sense: Sense, orientation_reversed: bool) -> Sense {

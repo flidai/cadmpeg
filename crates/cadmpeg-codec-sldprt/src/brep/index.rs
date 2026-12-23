@@ -59,6 +59,8 @@ pub(super) struct CarrierIndex {
     /// Carriers read with the wide-pointer framing: attribute, curve or surface, and whether a
     /// reference needs more than sixteen bits. Filled only when the scan is told to count.
     pub(super) wide_read: Vec<(u16, bool, bool)>,
+    /// Session work spent on the surfaces of rolling-ball blends.
+    pub(super) blend_work: std::cell::Cell<u64>,
 }
 
 impl CarrierIndex {

@@ -35,7 +35,13 @@ const MAX_NEAREST_STEPS: usize = 64;
 /// The longest step along the spine, in units of the longest correction of a station.
 const STRIDE: f64 = 8.0;
 const MAX_STATIONS: usize = 600;
+/// The places in each span of a curved B-spline spine at which a station is solved.
+const SPINE_STEPS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 const MAX_ROUNDS: usize = 8;
+/// The face vertices from which an analytic spine is tried.
+const MAX_BLEND_STARTS: usize = 4;
+/// Spine points on each side of the nearest one that a single cross-section needs.
+const NEAR_POINTS: usize = 2;
 /// A blend can rest on a blend. Deeper chains are left opaque.
 const MAX_DEPTH: usize = 4;
 /// The least weight of the middle pole of a cross-section, which is the cosine of half the angle.
@@ -43,7 +49,80 @@ const MIN_WEIGHT: f64 = 0.05;
 /// The largest weight: the contact points of a flatter section do not state its plane.
 const MAX_WEIGHT: f64 = 1.0 - 1.0e-9;
 
+/// The session work that one blend may take. A blend that needs more is left opaque.
+const BLEND_WORK: u64 = 100_000_000;
+/// The part of the session work that all blends of one decode may take, as a divisor.
+const BLEND_SHARE: u64 = 4;
+
 const WORK: &str = "fit SLDPRT rolling-ball blend";
+
+/// What bounds the solution of one blend.
+#[derive(Clone, Copy)]
+struct Bounds {
+    /// Blends that rest on this one.
+    depth: usize,
+    /// The session work that must be left.
+    floor: u64,
+}
+
+impl Bounds {
+    fn deeper(self) -> Self {
+        Self {
+            depth: self.depth + 1,
+            ..self
+        }
+    }
+}
+
+/// Run `fit` within the work that the blends of this decode may still take.
+fn within_work<T>(
+    ctx: &DecodeContext<'_>,
+    carriers: &CarrierIndex,
+    fit: impl FnOnce(Bounds) -> Result<Option<T>, CodecError>,
+) -> Result<Option<T>, CodecError> {
+    let share = ctx.policy().limits.max_work_units / BLEND_SHARE;
+    let spent = carriers.blend_work.get();
+    let before = ctx.work_remaining();
+    let allowance = share.saturating_sub(spent).min(BLEND_WORK);
+    // The last share of the session is kept for the rest of the decode.
+    let floor = before.saturating_sub(allowance).max(share);
+    if before <= floor {
+        return Ok(None);
+    }
+    let result = fit(Bounds { depth: 0, floor });
+    let used = before.saturating_sub(ctx.work_remaining());
+    carriers.blend_work.set(spent.saturating_add(used));
+    result
+}
+
+/// The solved surface of `blend` for a face with these `boundary` points, and whether its normal
+/// points away from the ball centre.
+pub(super) fn face_surface(
+    ctx: &DecodeContext<'_>,
+    carriers: &CarrierIndex,
+    blend: &BlendCarrier,
+    boundary: &[Point3],
+) -> Result<Option<(NurbsSurface, bool)>, CodecError> {
+    within_work(ctx, carriers, |bounds| {
+        // An analytic spine is followed from a vertex, which must not be where the blend runs out.
+        for near in boundary.iter().step_by(2).take(MAX_BLEND_STARTS) {
+            if let Some(mut ball) =
+                RollingBall::resolve(ctx, carriers, blend, *near, Reach::Whole, bounds)?
+            {
+                return ball.surface(ctx, boundary);
+            }
+        }
+        Ok(None)
+    })
+}
+
+/// How much of a stored spine is solved.
+#[derive(Clone, Copy, PartialEq)]
+enum Reach {
+    Whole,
+    /// The points next to the given one.
+    Near,
+}
 
 /// A surface that the ball touches.
 enum Support<'a> {
@@ -105,6 +184,8 @@ pub(super) struct RollingBall<'a> {
     supports: [Support<'a>; 2],
     stations: Vec<Station>,
     closed: bool,
+    /// The session work that must be left.
+    floor: u64,
 }
 
 /// One row of homogeneous poles across the blend.
@@ -126,7 +207,7 @@ impl<'a> Support<'a> {
         attr: u16,
         centres: &[Point3],
         radius: f64,
-        depth: usize,
+        bounds: Bounds,
     ) -> Result<Option<Self>, CodecError> {
         let centre = centres[centres.len() / 2];
         let touches = |support: &Self| -> Result<bool, CodecError> {
@@ -134,7 +215,7 @@ impl<'a> Support<'a> {
                 (contact.point.distance(centre) - radius).abs() <= AGREEMENT_MM
             }))
         };
-        if depth >= MAX_DEPTH {
+        if bounds.depth >= MAX_DEPTH {
             return Ok(None);
         }
         if let Some(carrier) = carriers.surface(attr) {
@@ -172,7 +253,9 @@ impl<'a> Support<'a> {
             return Ok(found);
         }
         if let Some(blend) = carriers.blend(attr) {
-            let Some(ball) = RollingBall::resolve(ctx, carriers, blend, centre, depth + 1)? else {
+            let Some(ball) =
+                RollingBall::resolve(ctx, carriers, blend, centre, Reach::Whole, bounds.deeper())?
+            else {
                 return Ok(None);
             };
             let support = Self::Ball(Box::new(ball));
@@ -187,7 +270,8 @@ impl<'a> Support<'a> {
                 pair.intersection,
                 0.0,
                 centre,
-                depth + 1,
+                Reach::Whole,
+                bounds.deeper(),
             )?
             else {
                 return Ok(None);
@@ -355,8 +439,8 @@ fn analytic_contact(
     }
 }
 
-/// The nearest point of a B-spline surface: a search from the last contact, then Newton steps on
-/// the condition that the connecting line is normal to the surface.
+/// The nearest point of a B-spline surface: Newton steps from the last contact, or from the result
+/// of a search when they do not end in a minimum.
 fn bspline_contact(
     ctx: &DecodeContext<'_>,
     geometry: &SurfaceGeometry,
@@ -366,22 +450,59 @@ fn bspline_contact(
     let SurfaceGeometry::Solved(SolvedSurfaceGeometry::Nurbs(surface)) = geometry else {
         return Ok(None);
     };
-    let Some(start) =
-        evaluation::nurbs_surface_parameter_near_point(ctx, surface, centre, seed.get())?
-    else {
+    let mut found = None;
+    if let Some(last) = seed.get() {
+        found = normal_foot(ctx, geometry, centre, last)?.filter(|foot| foot.minimum);
+    }
+    if found.is_none() {
+        let start =
+            evaluation::nurbs_surface_parameter_near_point(ctx, surface, centre, seed.get())?;
+        if let Some(start) = start {
+            found = normal_foot(ctx, geometry, centre, start.get())?;
+        }
+    }
+    let Some(foot) = found else {
         return Ok(None);
     };
-    let mut at = start.get();
-    let mut best: Option<(Point2, Point3, Vector3)> = None;
+    seed.set(Some(foot.at));
+    Ok(foot.normal.unit().map(|normal| Contact {
+        point: foot.point,
+        normal,
+    }))
+}
+
+struct Foot {
+    at: Point2,
+    point: Point3,
+    normal: Vector3,
+    /// The steps converged, and the distance has a minimum here.
+    minimum: bool,
+}
+
+/// Newton steps on the condition that the line to `centre` is normal to the surface.
+fn normal_foot(
+    ctx: &DecodeContext<'_>,
+    geometry: &SurfaceGeometry,
+    centre: Point3,
+    start: Point2,
+) -> Result<Option<Foot>, CodecError> {
+    let mut at = start;
+    let mut best: Option<Foot> = None;
     for _ in 0..MAX_NEWTON_STEPS {
         let Some(partials) = evaluation::surface_second_partials(ctx, geometry, at.u, at.v)? else {
             break;
         };
         let partials = partials.into_raw();
-        if best.is_none_or(|(_, point, _)| {
-            partials.point.distance(centre) <= point.distance(centre) + CONVERGED_MM
-        }) {
-            best = Some((at, partials.point, partials.du.cross(partials.dv)));
+        let nearer = best.as_ref().is_none_or(|best| {
+            partials.point.distance(centre) <= best.point.distance(centre) + CONVERGED_MM
+        });
+        if nearer {
+            best = Some(Foot {
+                at,
+                point: partials.point,
+                normal: partials.du.cross(partials.dv),
+                minimum: false,
+            });
         }
         let gap = partials.point.vector_from(centre);
         let residual = [gap.dot(partials.du), gap.dot(partials.dv)];
@@ -395,20 +516,19 @@ fn bspline_contact(
         let du = (uv * residual[1] - vv * residual[0]) / determinant;
         let dv = (uv * residual[0] - uu * residual[1]) / determinant;
         let next = Point2::new(at.u + du, at.v + dv);
-        if !next.u.is_finite() || !next.v.is_finite() || next == at {
+        if !next.u.is_finite() || !next.v.is_finite() {
             break;
         }
         let moved = (partials.du.scale(du) + partials.dv.scale(dv)).norm();
-        at = next;
-        if moved <= 0.1 * CONVERGED_MM {
+        if next == at || moved <= 0.1 * CONVERGED_MM {
+            if let Some(best) = best.as_mut().filter(|_| nearer) {
+                best.minimum = uu > 0.0 && determinant > 0.0;
+            }
             break;
         }
+        at = next;
     }
-    let Some((at, point, normal)) = best else {
-        return Ok(None);
-    };
-    seed.set(Some(at));
-    Ok(normal.unit().map(|normal| Contact { point, normal }))
+    Ok(best)
 }
 
 /// Points of a spine: the chart of an intersection curve, or two points of an analytic curve next
@@ -427,17 +547,33 @@ fn spine_points(
     let mut points = Vec::new();
     let (centre, frame, radii) = match spine {
         SolvedCurveGeometry::Nurbs(spine) => {
-            if spine.degree() != 1 || spine.pole_count() > MAX_STATIONS {
+            if spine.pole_count() * SPINE_STEPS.len() > MAX_STATIONS {
                 return Ok(None);
             }
-            points = ctx.collection_vec(spine.pole_count(), WORK)?;
-            for pole in spine.control_points() {
-                let point = pole.get();
-                if points
-                    .last()
-                    .is_none_or(|last: &Point3| last.distance(point) > AGREEMENT_MM)
-                {
+            points = ctx.collection_vec(spine.pole_count() * SPINE_STEPS.len(), WORK)?;
+            let mut push = |point: Point3| {
+                let last: Option<&Point3> = points.last();
+                if last.is_none_or(|last| last.distance(point) > AGREEMENT_MM) {
                     points.push(point);
+                }
+            };
+            if spine.degree() == 1 {
+                for pole in spine.control_points() {
+                    push(pole.get());
+                }
+            } else {
+                let knots = spine.knots().as_slice();
+                let inner = usize::try_from(spine.degree())
+                    .ok()
+                    .and_then(|degree| knots.get(degree..=spine.pole_count()));
+                for span in inner.unwrap_or_default().windows(2) {
+                    for ahead in SPINE_STEPS {
+                        let at = span[0] * (1.0 - ahead) + span[1] * ahead;
+                        let Some(point) = evaluation::nurbs_curve_point(ctx, spine, at)? else {
+                            return Ok(None);
+                        };
+                        push(point.get());
+                    }
                 }
             }
             return Ok((points.len() > 1).then_some(points));
@@ -489,18 +625,28 @@ impl<'a> RollingBall<'a> {
     /// The exact ball centres of `blend` at the points of its stored spine, when the ball touches
     /// both supports at each of them. Of an analytic spine only the part next to `near` is taken;
     /// [`Self::cover`] and [`Self::nearest`] follow the spine from there.
-    pub(super) fn resolve(
+    fn resolve(
         ctx: &DecodeContext<'_>,
         carriers: &'a CarrierIndex,
         blend: &BlendCarrier,
         near: Point3,
-        depth: usize,
+        reach: Reach,
+        bounds: Bounds,
     ) -> Result<Option<Self>, CodecError> {
         let supports = blend.supports.map(|support| match support {
             BlendSupportRef::Surface(attr) | BlendSupportRef::Pair(attr) => attr,
         });
         let radius = blend.signed_radius.abs();
-        Self::on_spine(ctx, carriers, supports, blend.spine, radius, near, depth)
+        Self::on_spine(
+            ctx,
+            carriers,
+            supports,
+            blend.spine,
+            radius,
+            near,
+            reach,
+            bounds,
+        )
     }
 
     fn on_spine(
@@ -510,12 +656,24 @@ impl<'a> RollingBall<'a> {
         spine: u16,
         radius: f64,
         near: Point3,
-        depth: usize,
+        reach: Reach,
+        bounds: Bounds,
     ) -> Result<Option<Self>, CodecError> {
-        let Some(points) = spine_points(ctx, carriers, spine, near)? else {
+        let Some(mut points) = spine_points(ctx, carriers, spine, near)? else {
             return Ok(None);
         };
-        let side = |attr| Support::resolve(ctx, carriers, attr, &points, radius, depth);
+        if reach == Reach::Near {
+            let nearest = (0..points.len())
+                .min_by(|left, right| {
+                    points[*left]
+                        .distance(near)
+                        .total_cmp(&points[*right].distance(near))
+                })
+                .unwrap_or(0);
+            points.truncate(nearest + NEAR_POINTS + 1);
+            points.drain(..nearest.saturating_sub(NEAR_POINTS));
+        }
+        let side = |attr| Support::resolve(ctx, carriers, attr, &points, radius, bounds);
         let (Some(first), Some(second)) = (side(supports[0])?, side(supports[1])?) else {
             return Ok(None);
         };
@@ -526,6 +684,7 @@ impl<'a> RollingBall<'a> {
             supports: [first, second],
             stations: Vec::new(),
             closed,
+            floor: bounds.floor,
         };
         for index in 0..points.len() {
             let from = points[index.saturating_sub(1)];
@@ -602,6 +761,9 @@ impl<'a> RollingBall<'a> {
         start: Point3,
         along: Vector3,
     ) -> Result<Option<Station>, CodecError> {
+        if ctx.work_remaining() <= self.floor {
+            return Ok(None);
+        }
         let mut centre = start;
         let mut last_step = f64::INFINITY;
         for _ in 0..MAX_NEWTON_STEPS {
@@ -663,6 +825,9 @@ impl<'a> RollingBall<'a> {
             return Ok(None);
         };
         for _ in 0..MAX_NEAREST_STEPS {
+            if ctx.work_remaining() <= self.floor {
+                return Ok(None);
+            }
             let along = station.direction;
             let step = point.vector_from(station.centre).dot(along);
             // No other station can be solved next to a run-out.
@@ -944,18 +1109,23 @@ pub(super) fn cross_section(
     if low.1 > high.1 {
         std::mem::swap(&mut low, &mut high);
     }
-    let Some(ball) = RollingBall::resolve(ctx, carriers, blend, low.0, 0)? else {
+    let found = within_work(ctx, carriers, |bounds| {
+        let ball = RollingBall::resolve(ctx, carriers, blend, low.0, Reach::Near, bounds)?;
+        match ball {
+            Some(ball) => ball.holds(ctx, low.0, AGREEMENT_MM),
+            None => Ok(None),
+        }
+    })?;
+    let Some(station) = found else {
         return Ok(None);
     };
-    let Some(station) = ball.holds(ctx, low.0, AGREEMENT_MM)? else {
-        return Ok(None);
-    };
+    let radius = blend.signed_radius.abs();
     let [a, b] = [low.0, high.0].map(|point| point.vector_from(station.centre));
     let across = b.dot(station.direction).abs() <= AGREEMENT_MM;
     let cosine = a.dot(b) / (a.norm() * b.norm());
     let weight = (0.5 * (1.0 + cosine)).sqrt();
     if !across
-        || (b.norm() - ball.radius).abs() > AGREEMENT_MM
+        || (b.norm() - radius).abs() > AGREEMENT_MM
         || !(MIN_WEIGHT..=MAX_WEIGHT).contains(&weight)
     {
         return Ok(None);
