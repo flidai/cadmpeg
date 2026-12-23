@@ -48,7 +48,10 @@ const MAX_DEPTH: usize = 4;
 /// The least weight of the middle pole of a cross-section, which is the cosine of half the angle.
 const MIN_WEIGHT: f64 = 0.05;
 /// The largest weight: the contact points of a flatter section do not state its plane.
-const MAX_WEIGHT: f64 = 1.0 - 1.0e-9;
+const MAX_WEIGHT: f64 = 1.0 - FLAT_SECTION;
+const FLAT_SECTION: f64 = 1.0e-9;
+/// The least determinant of three equations that state a point.
+const MIN_DETERMINANT: f64 = 1.0e-9;
 
 /// The session work that one blend may take. A blend that needs more is left opaque.
 const BLEND_WORK: u64 = 100_000_000;
@@ -88,9 +91,9 @@ fn within_work<T>(
     let share = ctx.policy().limits.max_work_units / BLEND_SHARE;
     let spent = carriers.blend_work.get();
     let before = ctx.work_remaining();
-    let allowance = share.saturating_sub(spent).min(BLEND_WORK);
+    let allowance = share.checked_sub(spent).unwrap_or(0).min(BLEND_WORK);
     // The last share of the session is kept for the rest of the decode.
-    let floor = before.saturating_sub(allowance).max(share);
+    let floor = before.checked_sub(allowance).unwrap_or(0).max(share);
     if before <= floor {
         return Ok(None);
     }
@@ -99,8 +102,11 @@ fn within_work<T>(
         floor,
         reach,
     });
-    let used = before.saturating_sub(ctx.work_remaining());
-    carriers.blend_work.set(spent.saturating_add(used));
+    // A sum past the integer range is past the share: no more blends.
+    let used = before.checked_sub(ctx.work_remaining()).unwrap_or(0);
+    carriers
+        .blend_work
+        .set(spent.checked_add(used).unwrap_or(share));
     result
 }
 
@@ -572,10 +578,13 @@ fn spine_points(
             } else {
                 SPINE_STEPS.len()
             };
-            let most = spine.pole_count().saturating_mul(steps);
-            if most > MAX_STATIONS {
+            let Some(most) = spine
+                .pole_count()
+                .checked_mul(steps)
+                .filter(|most| *most <= MAX_STATIONS)
+            else {
                 return Ok(None);
-            }
+            };
             points = ctx.collection_vec(most, WORK)?;
             let mut push = |point: Point3| {
                 let last: Option<&Point3> = points.last();
@@ -641,7 +650,7 @@ fn spine_points(
 fn solve(rows: [Vector3; 3], values: [f64; 3]) -> Option<Vector3> {
     let [a, b, c] = rows;
     let determinant = a.dot(b.cross(c));
-    (determinant.abs() > 1.0e-9).then(|| {
+    (determinant.abs() > MIN_DETERMINANT).then(|| {
         (b.cross(c).scale(values[0]) + c.cross(a).scale(values[1]) + a.cross(b).scale(values[2]))
             .scale(determinant.recip())
     })
@@ -686,7 +695,7 @@ impl<'a> RollingBall<'a> {
                 })
                 .unwrap_or(0);
             points.truncate(nearest + NEAR_POINTS + 1);
-            points.drain(..nearest.saturating_sub(NEAR_POINTS));
+            points.drain(..nearest.checked_sub(NEAR_POINTS).unwrap_or(0));
         }
         let side = |attr| Support::resolve(ctx, carriers, attr, &points, radius, bounds);
         let (Some(first), Some(second)) = (side(supports[0])?, side(supports[1])?) else {
@@ -702,7 +711,7 @@ impl<'a> RollingBall<'a> {
             floor: bounds.floor,
         };
         for index in 0..points.len() {
-            let from = points[index.saturating_sub(1)];
+            let from = points[index.checked_sub(1).unwrap_or(0)];
             let to = points[(index + 1).min(points.len() - 1)];
             let Some(along) = to.vector_from(from).unit() else {
                 return Ok(None);
@@ -969,7 +978,7 @@ impl<'a> RollingBall<'a> {
             (sections[high][pole][lane] - sections[low][pole][lane])
                 / (lengths[high] - lengths[low])
         };
-        let mut out = vec![[[0.0; 4]; 3]; count];
+        let mut out: Vec<Section> = sections.iter().map(|_| [[0.0; 4]; 3]).collect();
         for (index, row) in out.iter_mut().enumerate() {
             for (pole, lanes) in row.iter_mut().enumerate() {
                 for (lane, value) in lanes.iter_mut().enumerate() {

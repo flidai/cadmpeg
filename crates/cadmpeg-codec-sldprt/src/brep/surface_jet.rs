@@ -78,7 +78,7 @@ fn basis(knots: &[f64], degree: u32, count: usize, periodic: bool, at: f64) -> O
     } else {
         // The last knot that is not above the parameter opens its span.
         let above = knots[degree..=count].partition_point(|knot| *knot <= at);
-        degree + above.saturating_sub(1)
+        degree + above.checked_sub(1).unwrap_or(0)
     };
     let mut lanes = [[0.0; 3]; MAX_SUPPORT];
     lanes[0][0] = 1.0;

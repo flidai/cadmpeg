@@ -505,9 +505,10 @@ fn fitted_curve(
                 }
             }
             if !close {
-                if segments + u64_from_index(ends.len()).try_into().unwrap_or(u32::MAX)
-                    >= MAX_SEGMENTS
-                {
+                let waiting = u32::try_from(ends.len())
+                    .ok()
+                    .and_then(|ends| segments.checked_add(ends));
+                if waiting.is_none_or(|waiting| waiting >= MAX_SEGMENTS) {
                     return Ok(None);
                 }
                 let Some(middle) = station(from.0 + 0.5 * width)? else {
