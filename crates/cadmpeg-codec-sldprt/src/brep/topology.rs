@@ -126,6 +126,9 @@ pub(crate) struct Point {
     pub(crate) offset: usize,
 }
 
+/// Marker of a vertex coedge: the single coedge of an isolated-vertex loop.
+const VERTEX_COEDGE_MARKER: u8 = 0x3f;
+
 fn parse_sense(marker: u8) -> Option<Sense> {
     match marker {
         0x2b => Some(Sense::Forward),
@@ -391,6 +394,19 @@ fn set_tolerance_at(buf: &[u8], at: usize) -> bool {
     })
 }
 
+/// Vertex coedge `00 11`: the coedge of an isolated-vertex loop. It has the
+/// coedge layout, the marker [`VERTEX_COEDGE_MARKER`], and a null twin and edge
+/// reference. Returns the attribute and the owning loop attribute.
+fn parse_vertex_coedge(buf: &[u8], off: usize) -> Option<(u16, u16)> {
+    let p = body_start(buf, off, 0x11)?;
+    if p + 21 > buf.len() || buf.get(p + 20) != Some(&VERTEX_COEDGE_MARKER) {
+        return None;
+    }
+    let attr = attr_at(buf, p)?;
+    let refs = refs_be::<9>(buf, p + 2)?;
+    (refs[1] > 1 && refs[5] <= 1 && refs[6] <= 1).then_some((attr, refs[1]))
+}
+
 /// Vertex-use `00 12`: 24-byte body, magic at body+16, `refs[5]` at body+6.
 /// `refs[4]` = world-point attr.
 fn parse_vertex_use(buf: &[u8], off: usize) -> Option<VertexUse> {
@@ -539,9 +555,30 @@ pub(crate) struct Tables {
     /// The records that a hosted decode admitted by reference, and why it left
     /// other indices out.
     admission: rejection::AdmissionLog,
+    /// Loop heads whose only coedge is a vertex coedge. They keep the sibling
+    /// chain of the face intact and have no ring.
+    vertex_loops: HashMap<u16, Loop>,
 }
 
 impl Tables {
+    pub(super) fn vertex_loops(&self) -> &HashMap<u16, Loop> {
+        &self.vertex_loops
+    }
+
+    fn insert_vertex_loop(
+        &mut self,
+        ctx: &DecodeContext<'_>,
+        record: Loop,
+    ) -> Result<(), CodecError> {
+        ctx.insert_hash_map(
+            &mut self.vertex_loops,
+            record.attr,
+            record,
+            "index Parasolid topology vertex loops",
+        )
+        .map(|_previous| ())
+    }
+
     pub(super) fn bridges(&self) -> &HashMap<u16, Bridge> {
         &self.bridges
     }
@@ -691,6 +728,12 @@ impl Tables {
             &mut self.loops,
             deltas.loops,
             "merge Parasolid topology loops",
+        )?;
+        merge_missing(
+            ctx,
+            &mut self.vertex_loops,
+            deltas.vertex_loops,
+            "merge Parasolid topology vertex loops",
         )?;
         merge_missing(
             ctx,
@@ -1126,6 +1169,7 @@ fn scan_with_point_framing(
     let mut tolerant_vertices = Vec::new();
     let mut tolerant_bridges = Vec::new();
     let mut tolerant_edges = CandidateMap::new();
+    let mut vertex_coedges = HashMap::<u16, u16>::new();
     let scan_len = u64::try_from(body.len()).map_err(|_| {
         ctx.refuse_codec_limit("scan Parasolid typed topology", u64::MAX - 1, u64::MAX)
     })?;
@@ -1175,11 +1219,21 @@ fn scan_with_point_framing(
                     insert_candidates(ctx, &mut edge_candidates, candidates)?;
                 }
             }
-            0x11 => insert_candidates(
-                ctx,
-                &mut coedge_candidates,
-                parse_coedge_candidates(body, i),
-            )?,
+            0x11 => {
+                let candidates = parse_coedge_candidates(body, i);
+                if candidates.is_empty() {
+                    if let Some((attr, owner)) = parse_vertex_coedge(body, i) {
+                        ctx.insert_hash_map(
+                            &mut vertex_coedges,
+                            attr,
+                            owner,
+                            "index Parasolid vertex coedges",
+                        )?;
+                    }
+                } else {
+                    insert_candidates(ctx, &mut coedge_candidates, candidates)?;
+                }
+            }
             0x12 => {
                 if let Some(record) = parse_vertex_use(body, i) {
                     t.insert_vertex_use(ctx, record)?;
@@ -1280,12 +1334,16 @@ fn scan_with_point_framing(
     for record in loop_candidates {
         let owner = record.refs[2];
         let first = record.refs[1];
-        if t.bridges.contains_key(&owner)
-            && t.coedges
-                .get(&first)
-                .is_some_and(|coedge| coedge.refs[1] == record.attr)
+        if !t.bridges.contains_key(&owner) {
+            continue;
+        }
+        if t.coedges
+            .get(&first)
+            .is_some_and(|coedge| coedge.refs[1] == record.attr)
         {
             t.insert_loop(ctx, record)?;
+        } else if vertex_coedges.get(&first) == Some(&record.attr) {
+            t.insert_vertex_loop(ctx, record)?;
         }
     }
     Ok(t)
@@ -1798,5 +1856,136 @@ mod tests {
         assert_eq!(point.refs, vec![0, 0x0102, 0, 0]);
         assert_eq!(point.xyz_m, [4.0, 5.0, 6.0]);
         assert_eq!(point.xyz_offset, 16);
+    }
+    const TOLERANCE_M: f64 = 1.0e-6;
+
+    fn scan_bytes(bytes: &[u8]) -> super::Tables {
+        let arena = DecodeArena::new();
+        let (ctx, _) =
+            DecodeContext::from_root_bytes(bytes, &arena, &DecodePolicy::service()).expect("root");
+        scan(&ctx, bytes).expect("topology scan")
+    }
+
+    fn point_record(attr: u16) -> Vec<u8> {
+        let mut bytes = vec![0, 0x1d];
+        bytes.extend(attr.to_be_bytes());
+        bytes.extend(0_u32.to_be_bytes());
+        for reference in [0_u16, 0, 0, 0] {
+            bytes.extend(reference.to_be_bytes());
+        }
+        for value in [1.0_f64, 2.0, 3.0] {
+            bytes.extend(value.to_be_bytes());
+        }
+        bytes
+    }
+
+    fn vertex_use_record(attr: u16, point: u16, cell: [u8; 8]) -> Vec<u8> {
+        let mut bytes = vec![0, 0x12];
+        bytes.extend(attr.to_be_bytes());
+        bytes.extend(1_u32.to_be_bytes());
+        for reference in [0_u16, 0, 0, 0, point] {
+            bytes.extend(reference.to_be_bytes());
+        }
+        bytes.extend(cell);
+        bytes
+    }
+
+    fn edge_use_record(attr: u16, cell: [u8; 8], refs: [u16; 6]) -> Vec<u8> {
+        let mut bytes = vec![0, 0x10];
+        bytes.extend(attr.to_be_bytes());
+        bytes.extend(1_u32.to_be_bytes());
+        bytes.extend(0_u16.to_be_bytes());
+        bytes.extend(cell);
+        for reference in refs {
+            bytes.extend(reference.to_be_bytes());
+        }
+        bytes
+    }
+
+    fn coedge_record(attr: u16, owner: u16, start: u16, edge: u16, marker: u8) -> Vec<u8> {
+        let mut bytes = vec![0, 0x11];
+        bytes.extend(attr.to_be_bytes());
+        for reference in [0, owner, attr, attr, start, 0, edge, 0, 0] {
+            bytes.extend(u16::to_be_bytes(reference));
+        }
+        bytes.push(marker);
+        bytes
+    }
+
+    fn loop_record(attr: u16, first: u16, bridge: u16) -> Vec<u8> {
+        let mut bytes = vec![0, 0x0f];
+        bytes.extend(attr.to_be_bytes());
+        bytes.extend(0_u32.to_be_bytes());
+        for reference in [0, first, bridge, 0] {
+            bytes.extend(u16::to_be_bytes(reference));
+        }
+        bytes
+    }
+
+    #[test]
+    fn toleranced_vertex_use_is_admitted_with_its_world_point() {
+        let tolerance = TOLERANCE_M.to_be_bytes();
+        let mut bytes = point_record(60);
+        bytes.extend(vertex_use_record(50, 60, tolerance));
+        bytes.extend(coedge_record(70, 80, 50, 90, 0x2b));
+        bytes.extend([0; 16]);
+        let tables = scan_bytes(&bytes);
+        let vertex = tables.vertex_uses.get(&50).expect("tolerant vertex-use");
+        assert_eq!(vertex.refs[4], 60);
+        assert_eq!(vertex.tolerance_m, Some(TOLERANCE_M));
+
+        // Without its world point the cell is not anchored and the candidate
+        // is not a record.
+        let mut bytes = vertex_use_record(50, 60, tolerance);
+        bytes.extend(coedge_record(70, 80, 50, 90, 0x2b));
+        bytes.extend([0; 16]);
+        assert!(scan_bytes(&bytes).vertex_uses.is_empty());
+
+        // A tolerance that is not a plausible length is not a tolerance.
+        let mut bytes = point_record(60);
+        bytes.extend(vertex_use_record(50, 60, 1.0e3_f64.to_be_bytes()));
+        bytes.extend(coedge_record(70, 80, 50, 90, 0x2b));
+        bytes.extend([0; 16]);
+        assert!(scan_bytes(&bytes).vertex_uses.is_empty());
+    }
+
+    #[test]
+    fn toleranced_edge_use_is_admitted_when_a_coedge_names_it() {
+        let refs = [70, 91, 92, 1, 1, 1];
+        let mut bytes = edge_use_record(90, TOLERANCE_M.to_be_bytes(), refs);
+        bytes.extend(coedge_record(70, 80, 50, 90, 0x2b));
+        bytes.extend([0; 16]);
+        let tables = scan_bytes(&bytes);
+        let edge = tables.edge_uses.get(&90).expect("toleranced edge-use");
+        assert_eq!(edge.references, EdgeReferences::Bare(refs));
+        assert_eq!(edge.references.curve(), 1);
+
+        let mut bytes = edge_use_record(90, TOLERANCE_M.to_be_bytes(), refs);
+        bytes.extend(coedge_record(70, 80, 50, 91, 0x2b));
+        bytes.extend([0; 16]);
+        assert!(scan_bytes(&bytes).edge_uses.is_empty());
+
+        let mut bytes = edge_use_record(90, MAGIC, refs);
+        bytes.extend([0; 16]);
+        assert!(scan_bytes(&bytes).edge_uses.contains_key(&90));
+    }
+
+    #[test]
+    fn vertex_loop_is_kept_apart_from_the_ring_loops() {
+        let mut bytes = topology_bridge(10, 20);
+        bytes.extend(loop_record(20, 30, 10));
+        bytes.extend(coedge_record(30, 20, 50, 0, 0x3f));
+        bytes.extend([0; 16]);
+        let tables = scan_bytes(&bytes);
+        assert!(tables.vertex_loops.contains_key(&20));
+        assert!(!tables.loops.contains_key(&20));
+        assert!(tables.coedges.is_empty());
+
+        // A coedge that names an edge is not a vertex coedge.
+        let mut bytes = topology_bridge(10, 20);
+        bytes.extend(loop_record(20, 30, 10));
+        bytes.extend(coedge_record(30, 20, 50, 90, 0x3f));
+        bytes.extend([0; 16]);
+        assert!(scan_bytes(&bytes).vertex_loops.is_empty());
     }
 }

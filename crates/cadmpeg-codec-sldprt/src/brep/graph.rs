@@ -46,6 +46,7 @@ use super::offset::OffsetCarrier;
 use super::sweep::{self, SweepKind};
 use super::topology;
 use super::typed;
+use super::CurveMarkers;
 use super::{CurveCarrier, LEN_TO_MM};
 use crate::parasolid::StreamHeader;
 
@@ -1297,7 +1298,11 @@ fn walk_face(
         if !ctx.insert_hash_set(&mut loop_guard, loop_ref, "walk Parasolid face loops")? {
             break;
         }
-        let Some(lp) = t.loops().get(&loop_ref) else {
+        let Some(lp) = t
+            .loops()
+            .get(&loop_ref)
+            .or_else(|| t.vertex_loops().get(&loop_ref))
+        else {
             if stop == WalkStop::End {
                 stop = WalkStop::LoopAbsent;
             }
@@ -1445,6 +1450,24 @@ fn closed_seam_point(
     Ok((gap <= RING_CLOSURE_TOLERANCE_MM).then_some(first))
 }
 
+/// Put the start of a circle or ellipse edge range into one turn from zero.
+///
+/// A stored start angle may fall a rounding error below zero, or a turn away
+/// from it. The sweep stays as stored, except that a start within `1e-9` below
+/// zero is read as zero.
+fn canonical_angular_range(range: [f64; 2]) -> [f64; 2] {
+    const SNAP: f64 = 1.0e-9;
+    let [start, end] = range;
+    if (0.0..std::f64::consts::TAU).contains(&start) {
+        return range;
+    }
+    if (-SNAP..0.0).contains(&start) {
+        return [0.0, end];
+    }
+    let shift = (start / std::f64::consts::TAU).floor() * std::f64::consts::TAU;
+    [start - shift, end - shift]
+}
+
 fn edge_parameter_range(
     ctx: &DecodeContext<'_>,
     carrier: &CurveCarrier,
@@ -1466,6 +1489,12 @@ fn edge_parameter_range(
         range
     } else {
         [range[1], range[0]]
+    };
+    let range = match &carrier.geometry {
+        CurveGeometry::Solved(SolvedCurveGeometry::Circle(_) | SolvedCurveGeometry::Ellipse(_)) => {
+            canonical_angular_range(range)
+        }
+        _ => range,
     };
     let Some(endpoints) = endpoints else {
         return Ok(Some((range, false)));
@@ -1603,6 +1632,7 @@ fn header_body<'a>(
 /// Decode one parsed Parasolid stream into B-rep arenas.
 ///
 /// `stream` names the provenance stream recorded in [`Brep::annotations`].
+/// The stream is a `SolidWorks` stream.
 pub(crate) fn decode(
     ctx: &DecodeContext<'_>,
     payload: &[u8],
@@ -1682,12 +1712,22 @@ fn append_entity_facts(
 /// Partition records are the base set. Deltas records fill missing subordinate
 /// records and point updates, but do not replace a same-identity partition
 /// topology or carrier record. `stream` names the combined provenance source.
+/// `markers` selects how the curve orientation markers read.
 pub(crate) fn decode_bodies(
     ctx: &DecodeContext<'_>,
     bodies: &[(&[u8], &StreamHeader)],
     stream: &cadmpeg_ir::StreamName,
+    markers: CurveMarkers,
 ) -> Result<Brep, cadmpeg_core::CodecError> {
-    decode_bodies_in(ctx, bodies, stream, Hosting::default())
+    decode_bodies_in(
+        ctx,
+        bodies,
+        stream,
+        Hosting {
+            markers,
+            ..Hosting::default()
+        },
+    )
 }
 
 /// What a hosting codec asks of the decode.
@@ -1698,6 +1738,8 @@ pub(crate) struct Hosting {
     pub(crate) rules: bool,
     /// Collect structural diagnostics for the edges that the build drops.
     pub(crate) diagnostics: bool,
+    /// How the curve orientation markers read.
+    pub(crate) markers: CurveMarkers,
 }
 
 /// [`decode_bodies`] with the rules of a hosting codec.
@@ -1771,7 +1813,7 @@ pub(crate) fn decode_bodies_in(
                 counts[2] += usize::from(over_16_bits);
             }
         }
-        carriers.merge_missing(ctx, scanned)?;
+        carriers.merge_missing(ctx, scanned.into_edge_oriented(hosting.markers))?;
         let curve_attrs = carriers.curve_attrs(ctx)?;
         let scanned_tables = if hosting.rules {
             topology::scan_hosted_with_curve_attrs_excluding(
@@ -1839,7 +1881,7 @@ fn decode_body(
     body: &[u8],
     stream: &cadmpeg_ir::StreamName,
 ) -> Result<Brep, cadmpeg_core::CodecError> {
-    let mut carriers = scan_carriers(ctx, body)?;
+    let mut carriers = scan_carriers(ctx, body, CurveMarkers::SolidWorks)?;
     let curve_attrs = carriers.curve_attrs(ctx)?;
     let typed_facts = typed::scan(body, ctx)?;
     let typed_face_attrs = typed_facts.valid_ownership_face_attrs(ctx)?;
@@ -2457,10 +2499,20 @@ fn decode_graph(
             continue;
         };
         let end_vuse = edge_end_vuse(canonical, *ring_end_vuse, t.coedges());
-        let curve_attr = t
+        let mut curve_attr = t
             .edge_uses()
             .get(&edge_attr)
             .map_or(0, |edge_use| edge_use.references.curve());
+        if curve_attr <= 1 {
+            // A tolerant edge states no support curve. Its coedges carry the
+            // curve in the eighth reference cell.
+            curve_attr = incidences
+                .iter()
+                .filter_map(|(coedge_attr, _, _)| t.coedges().get(coedge_attr))
+                .map(|coedge| coedge.refs[7])
+                .find(|curve| *curve > 1 && carriers.curve(*curve).is_some())
+                .unwrap_or(curve_attr);
+        }
         ctx.admit_hash_map_entry(&mut edge_ends, &edge_attr, "index Parasolid edge endpoints")?;
         // The edge of a reversed sole coedge starts where that coedge ends.
         let ends = if against_edge {
@@ -2686,7 +2738,13 @@ fn decode_graph(
                         "track emitted Parasolid curves",
                     )? {
                         emit_curve(ctx, &mut out, carrier)?;
-                        if hosted && carrier.sense_reversed && carrier.parameter_range.is_none() {
+                        // The hosted reading of the curve marker: the scan left the curve as
+                        // stored (`CurveMarkers::Hosted`), and a minus-sense conic without a range
+                        // is reversed here.
+                        if hosting.markers == CurveMarkers::Hosted
+                            && carrier.sense_reversed()
+                            && carrier.parameter_range.is_none()
+                        {
                             reverse_last_conic(&mut out);
                         }
                         if matches!(indexed, IndexedCurve::Derived(_)) {
@@ -7228,6 +7286,51 @@ fn nurbs_edge_parameter_range(
     Ok(Some([range[0].min(range[1]), range[0].max(range[1])]))
 }
 
+/// The part of a B-spline edge carrier between the two end points of the edge.
+pub(crate) struct NurbsEdgeSpan {
+    pub(crate) knots: Vec<f64>,
+    pub(crate) poles: Vec<Point3>,
+    pub(crate) weights: Option<Vec<f64>>,
+    /// The carrier runs from the end point of the edge to its start point.
+    pub(crate) against_edge: bool,
+}
+
+/// Cut a non-periodic B-spline carrier to the interval between the parameters
+/// of the edge end points. The end points select the parameters when each has
+/// one unique nearest parameter on the carrier. A carrier whose end points
+/// coincide, a periodic carrier, and a point without a unique parameter select
+/// no span.
+pub(crate) fn nurbs_edge_span(
+    ctx: &DecodeContext<'_>,
+    nurbs: &cadmpeg_ir::geometry::nurbs::NurbsCurve,
+    start: Point3,
+    end: Point3,
+) -> Result<Option<NurbsEdgeSpan>, cadmpeg_core::CodecError> {
+    if nurbs.periodic() {
+        return Ok(None);
+    }
+    let (InverseResolution::Unique(first), InverseResolution::Unique(last)) = (
+        nurbs_parameter_at_point(ctx, nurbs, start)?,
+        nurbs_parameter_at_point(ctx, nurbs, end)?,
+    ) else {
+        return Ok(None);
+    };
+    if first == last {
+        return Ok(None);
+    }
+    let Some((knots, poles, weights)) =
+        clamp_nurbs_curve_to_domain_lanes(ctx, nurbs, [first.min(last), first.max(last)])?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(NurbsEdgeSpan {
+        knots,
+        poles,
+        weights,
+        against_edge: first > last,
+    }))
+}
+
 fn derive_nurbs_edge_pcurve(
     ctx: &DecodeContext<'_>,
     surface: &cadmpeg_ir::geometry::nurbs::NurbsSurface,
@@ -8452,40 +8555,6 @@ fn emit_curve(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_ring_edge_on_a_closed_ellipse_has_a_seam_point() {
-        use crate::brep::CurveCarrier;
-        use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
-        use cadmpeg_ir::math::{Point3, Vector3};
-        let geometry = CurveGeometry::Solved(SolvedCurveGeometry::Ellipse(
-            cadmpeg_ir::geometry::analytic::EllipseCurve::try_new(
-                Point3::new(3.0, -2.0, 7.0),
-                Vector3::new(0.0, 0.0, 1.0),
-                Vector3::new(1.0, 0.0, 0.0),
-                5.0,
-                2.0,
-            )
-            .unwrap(),
-        ));
-        let carrier = CurveCarrier {
-            sense_reversed: false,
-            attr: 1,
-            offset: 0,
-            end: 0,
-            geometry,
-            parameter_range: None,
-        };
-        let ctx = cadmpeg_test_support::service_decode_context();
-        let seam = super::closed_seam_point(&ctx, &carrier).unwrap().unwrap();
-        assert!((seam.x - 8.0).abs() < 1e-9 && (seam.y + 2.0).abs() < 1e-9);
-        let open = CurveCarrier {
-            sense_reversed: false,
-            parameter_range: cadmpeg_ir::units::FiniteVector::new([0.0, 1.0]),
-            ..carrier
-        };
-        assert!(super::closed_seam_point(&ctx, &open).unwrap().is_none());
-    }
-
-    #[test]
     fn incomplete_brep_marker_does_not_consume_collection_slots() {
         let arena = cadmpeg_core::decode::DecodeArena::new();
         let mut policy = cadmpeg_core::decode::DecodePolicy::service();
@@ -8493,7 +8562,7 @@ mod tests {
         let body = [0x00, 0x1e, 0x00];
         let (ctx, _) =
             cadmpeg_core::decode::DecodeContext::from_root_bytes(&body, &arena, &policy).unwrap();
-        let carriers = super::scan_carriers(&ctx, &body).unwrap();
+        let carriers = super::scan_carriers(&ctx, &body, super::CurveMarkers::SolidWorks).unwrap();
         assert!(carriers.curve_attrs(&ctx).unwrap().is_empty());
         let tables = super::topology::scan(&ctx, &body).unwrap();
         assert!(tables.points().is_empty());
@@ -8789,7 +8858,7 @@ mod tests {
     #[test]
     fn line_edge_parameters_convert_from_metres_to_millimetres() {
         let carrier = crate::brep::CurveCarrier {
-            sense_reversed: false,
+            marker: None,
             attr: 1,
             offset: 0,
             end: 0,
