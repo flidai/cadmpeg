@@ -9,8 +9,8 @@ use super::{FITTED_TOLERANCE_MM, FIT_TOLERANCE_MM, NULL_TOLERANCE};
 use crate::brep::index::scan_carriers;
 use crate::brep::CurveMarkers;
 use crate::test_support::parasolid::{
-    be16, be32, bef64, cone_carrier, cylinder_carrier, f64_array, nurbs_surface_carrier,
-    plane_carrier, sphere_carrier, torus_carrier, u16_array,
+    be16, be32, bef64, blend_surface_carrier, cone_carrier, cylinder_carrier, f64_array,
+    nurbs_surface_carrier, plane_carrier, sphere_carrier, torus_carrier, u16_array,
 };
 
 const RADIUS_M: f64 = 0.02;
@@ -272,4 +272,35 @@ fn a_parameter_curve_can_leave_the_knot_range_only_by_rounding() {
     let last = |curve: &NurbsCurve| curve.control_points().last().expect("pole").get();
     assert!(last(&inside).distance(last(&beyond)) < 1.0e-9);
     assert!(spans(1.001).is_none());
+}
+
+#[test]
+fn every_record_that_names_a_parameter_curve_is_charged_for_its_poles() {
+    // Poles at one place of the spine: the test for a cross-section reads all of them.
+    let count: u16 = 2_000;
+    let poles: Vec<f64> = (0..count).flat_map(|at| [0.5, f64::from(at)]).collect();
+    let mut multiplicities = vec![1; usize::from(count)];
+    multiplicities[0] = 2;
+    multiplicities[usize::from(count) - 1] = 2;
+    let knots: Vec<f64> = (0..count).map(f64::from).collect();
+    let curve = parameter_curve(1, &poles, &multiplicities, &knots);
+    let work = |blend: bool, records: u16| {
+        let mut bytes = if blend {
+            blend_surface_carrier(30, [10, 11], 20, 0.001)
+        } else {
+            cylinder_carrier(30, [0.0; 3], [0.0, 0.0, 1.0], RADIUS_M)
+        };
+        bytes.extend(&curve);
+        for _ in 0..records {
+            bytes.extend(surface_curve(1, NULL_TOLERANCE));
+        }
+        let ctx = service_decode_context();
+        let before = ctx.work_remaining();
+        scan_carriers(&ctx, &bytes, CurveMarkers::SolidWorks).expect("carrier scan");
+        before - ctx.work_remaining()
+    };
+    for blend in [true, false] {
+        let more = work(blend, 40) - work(blend, 20);
+        assert!(more >= 20 * u64::from(count), "{blend}: {more}");
+    }
 }

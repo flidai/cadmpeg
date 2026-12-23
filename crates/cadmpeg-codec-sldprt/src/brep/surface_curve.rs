@@ -77,6 +77,14 @@ fn record_at(bytes: &[u8], offset: usize) -> Option<Record> {
         })
 }
 
+/// Charge one pass over the poles of `curve`. Any number of records can name one curve.
+fn charge_poles(ctx: &DecodeContext<'_>, curve: &ParameterCurve) -> Result<(), CodecError> {
+    ctx.charge_work(
+        u64_from_index(curve.poles.len()),
+        "read Parasolid parameter curve",
+    )
+}
+
 /// The blend of each `00 89` curve that crosses a rolling-ball blend at one place of its spine.
 ///
 /// The first parameter of a blend is the parameter of its spine, and the second runs from 0 at the
@@ -104,12 +112,15 @@ pub(super) fn blend_sections(
             Some(curves) => curves,
             None => curves.insert(spline::scan_parameter_curves(ctx, bytes)?),
         };
-        if curves.get(&found.curve).is_some_and(|curve| {
-            curve
-                .poles
-                .iter()
-                .all(|pole| (pole.u - curve.poles[0].u).abs() <= SAME_PLACE)
-        }) {
+        let Some(curve) = curves.get(&found.curve) else {
+            continue;
+        };
+        charge_poles(ctx, curve)?;
+        if curve
+            .poles
+            .iter()
+            .all(|pole| (pole.u - curve.poles[0].u).abs() <= SAME_PLACE)
+        {
             ctx.admit_hash_map_entry(&mut out, &found.attr, "index blend cross-sections")?;
             out.entry(found.attr).or_insert(found.surface);
         }
@@ -145,6 +156,7 @@ pub(super) fn scan(
         else {
             continue;
         };
+        charge_poles(ctx, curve)?;
         let nurbs = match &surface.geometry {
             SurfaceGeometry::Solved(SolvedSurfaceGeometry::Cylinder(cylinder)) => {
                 cylinder_curve(ctx, cylinder, curve)?
