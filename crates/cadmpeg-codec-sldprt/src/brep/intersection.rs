@@ -1000,7 +1000,9 @@ mod tests {
         let (mut turned, mut turned_uv) = decoded(crate::brep::CurveMarkers::SolidWorks);
         assert_ne!(turned, stored);
         turned.reverse();
-        turned_uv.iter_mut().for_each(|row| row.reverse());
+        for row in &mut turned_uv {
+            row.reverse();
+        }
         assert_eq!((turned, turned_uv), (stored, stored_uv));
     }
 
