@@ -183,6 +183,8 @@ impl Geometry<'_> {
 struct Contact {
     point: Point3,
     normal: Vector3,
+    /// The place in the parameters of a B-spline surface.
+    at: Option<Point2>,
 }
 
 /// A ball centre, its two contacts, and the direction of the spine there.
@@ -324,15 +326,28 @@ impl<'a> Support<'a> {
             },
             Self::Offset { base, distance } => Ok(base.contact(ctx, centre)?.map(|foot| Contact {
                 point: foot.point.translated(foot.normal, *distance),
-                normal: foot.normal,
+                ..foot
             })),
             Self::Ball(ball) => Ok(ball.nearest(ctx, centre)?.and_then(|station| {
                 let outward = centre.vector_from(station.centre).unit()?;
                 Some(Contact {
                     point: station.centre.translated(outward, ball.radius),
                     normal: outward,
+                    at: None,
                 })
             })),
+        }
+    }
+}
+
+impl Support<'_> {
+    /// Look for the next contact from `contact`. The last contact can be on another part of the
+    /// surface, or beyond its end, where the steps lead to a foot that is no contact.
+    fn start_from(&self, contact: &Contact) {
+        match self {
+            Self::Surface { seed, .. } => seed.set(contact.at.or(seed.get())),
+            Self::Offset { base, .. } => base.start_from(contact),
+            Self::Ball(_) => {}
         }
     }
 }
@@ -406,6 +421,7 @@ fn analytic_contact(
         Some(Contact {
             point: middle.translated(normal, radius),
             normal,
+            at: None,
         })
     };
     match surface {
@@ -415,6 +431,7 @@ fn analytic_contact(
             Some(Contact {
                 point: centre.translated(normal, -height),
                 normal,
+                at: None,
             })
         }
         SolvedSurfaceGeometry::Cylinder(cylinder) => {
@@ -440,6 +457,7 @@ fn analytic_contact(
                     .translated(axis, along * cos)
                     .translated(outward, ring),
                 normal: outward.scale(cos) + axis.scale(-sin),
+                at: None,
             })
         }
         SolvedSurfaceGeometry::Sphere(sphere) => {
@@ -489,6 +507,7 @@ fn bspline_contact(
     Ok(foot.normal.unit().map(|normal| Contact {
         point: foot.point,
         normal,
+        at: Some(foot.at),
     }))
 }
 
@@ -762,10 +781,15 @@ impl<'a> RollingBall<'a> {
         let touches = [first, second].iter().all(|contact| {
             (contact.point.distance(centre) - self.radius).abs() <= FIT_TOLERANCE_MM
         });
+        // One point, which each support has at a place of its own.
+        let beside = Contact {
+            at: second.at,
+            ..first
+        };
         Ok(
             (touches && first.point.distance(second.point) <= AGREEMENT_MM).then_some(Station {
                 centre,
-                contact: [first; 2],
+                contact: [first, beside],
                 direction: along,
             }),
         )
@@ -887,6 +911,9 @@ impl<'a> RollingBall<'a> {
             while next.is_none() && step.abs() > near {
                 // A long step can leave the spine. The correction of a station is bounded.
                 let start = station.centre.translated(along, step);
+                for (support, contact) in self.supports.iter().zip(&station.contact) {
+                    support.start_from(contact);
+                }
                 next = match self.station(ctx, start, along)? {
                     None => self.runout(ctx, start, along)?,
                     next => next,
@@ -1058,7 +1085,9 @@ impl<'a> RollingBall<'a> {
         if !self.is_at(&station, across[1], FIT_TOLERANCE_MM) {
             return Ok(Some((false, station)));
         }
-        for (support, point) in self.supports.iter().zip([across[0], across[2]]) {
+        let contacts = station.contact.iter().zip([across[0], across[2]]);
+        for (support, (contact, point)) in self.supports.iter().zip(contacts) {
+            support.start_from(contact);
             let foot = support.contact(ctx, point)?;
             if foot.is_none_or(|foot| foot.point.distance(point) > FIT_TOLERANCE_MM) {
                 return Ok(Some((false, station)));

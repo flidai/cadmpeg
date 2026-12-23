@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 use cadmpeg_core::decode::DecodeContext;
 use cadmpeg_ir::geometry::nurbs::NurbsSurface;
+use cadmpeg_ir::geometry::{SolvedSurfaceGeometry, SurfaceGeometry};
 use cadmpeg_ir::math::Point3;
 use cadmpeg_test_support::service_decode_context;
 
-use super::{cross_section, face_surface, AGREEMENT_MM, FIT_TOLERANCE_MM};
+use super::{cross_section, face_surface, Geometry, Support, AGREEMENT_MM, FIT_TOLERANCE_MM};
 use crate::brep::evaluation::{nurbs_curve_point, nurbs_surface_partials};
 use crate::brep::index::{scan_carriers, CarrierIndex};
 use crate::brep::CurveMarkers;
@@ -130,6 +131,33 @@ fn a_support_can_be_an_offset_surface_or_a_blend() {
     let boundary = [Point3::new(0.0, 3.0, 0.0), Point3::new(5.0, 2.0, 1.0)];
     let fit = fitted(&nested, 31, &boundary).expect("blend surface");
     check(&fit, 1.0, |point| Point3::new(point.x, 3.0, 1.0));
+}
+
+#[test]
+fn a_contact_starts_from_the_place_of_the_station_it_belongs_to() {
+    let mut bytes = corner();
+    bytes.extend(blend_surface_carrier(30, [10, 11], 20, 0.001));
+    let boundary = [Point3::new(0.0, 1.0, 0.0), Point3::new(40.0, 0.0, 1.0)];
+    let (surface, _) = fitted(&bytes, 30, &boundary).expect("blend surface");
+    let geometry = SurfaceGeometry::Solved(SolvedSurfaceGeometry::Nurbs(surface));
+    let support = Support::on(Geometry::Carrier(&geometry), false);
+    let ctx = service_decode_context();
+    let contact = |x: f64| {
+        support
+            .contact(&ctx, Point3::new(x, 0.4, 0.5))
+            .expect("resources")
+            .expect("contact")
+    };
+    let place = || match &support {
+        Support::Surface { seed, .. } => seed.get(),
+        _ => None,
+    };
+    let near = contact(2.0);
+    assert_eq!(place(), near.at);
+    contact(38.0);
+    assert_ne!(place(), near.at);
+    support.start_from(&near);
+    assert_eq!(place(), near.at);
 }
 
 #[test]
