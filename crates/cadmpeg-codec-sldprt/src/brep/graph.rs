@@ -8265,7 +8265,7 @@ fn synthesize_sphere_seams(
                 let vertex = before.into_iter().find(|vertex| at_pole(vertex))?;
                 after
                     .into_iter()
-                    .any(|vertex| at_pole(vertex))
+                    .any(&at_pole)
                     .then_some((index + 1, vertex))
             });
             let Some((position, pole_vertex)) = pole else {

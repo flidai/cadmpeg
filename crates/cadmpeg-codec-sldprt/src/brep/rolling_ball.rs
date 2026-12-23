@@ -63,12 +63,15 @@ struct Bounds {
     depth: usize,
     /// The session work that must be left.
     floor: u64,
+    /// How much of a stored spine is solved.
+    reach: Reach,
 }
 
 impl Bounds {
     fn deeper(self) -> Self {
         Self {
             depth: self.depth + 1,
+            reach: Reach::Whole,
             ..self
         }
     }
@@ -78,6 +81,7 @@ impl Bounds {
 fn within_work<T>(
     ctx: &DecodeContext<'_>,
     carriers: &CarrierIndex,
+    reach: Reach,
     fit: impl FnOnce(Bounds) -> Result<Option<T>, CodecError>,
 ) -> Result<Option<T>, CodecError> {
     let share = ctx.policy().limits.max_work_units / BLEND_SHARE;
@@ -89,7 +93,11 @@ fn within_work<T>(
     if before <= floor {
         return Ok(None);
     }
-    let result = fit(Bounds { depth: 0, floor });
+    let result = fit(Bounds {
+        depth: 0,
+        floor,
+        reach,
+    });
     let used = before.saturating_sub(ctx.work_remaining());
     carriers.blend_work.set(spent.saturating_add(used));
     result
@@ -103,11 +111,21 @@ pub(super) fn face_surface(
     blend: &BlendCarrier,
     boundary: &[Point3],
 ) -> Result<Option<(NurbsSurface, bool)>, CodecError> {
-    within_work(ctx, carriers, |bounds| {
+    within_work(ctx, carriers, Reach::Whole, |bounds| {
+        if boundary.is_empty() {
+            // The edges of a blend around a closed spine can be without vertices. Of an analytic
+            // spine only a part would be known.
+            let near = Point3::new(0.0, 0.0, 0.0);
+            let ball = RollingBall::resolve(ctx, carriers, blend, near, bounds)?;
+            return match ball {
+                Some(mut ball) if ball.closed => ball.surface(ctx, boundary),
+                _ => Ok(None),
+            };
+        }
         // An analytic spine is followed from a vertex, which must not be where the blend runs out.
         for near in boundary.iter().step_by(2).take(MAX_BLEND_STARTS) {
             if let Some(mut ball) =
-                RollingBall::resolve(ctx, carriers, blend, *near, Reach::Whole, bounds)?
+                RollingBall::resolve(ctx, carriers, blend, *near, bounds)?
             {
                 return ball.surface(ctx, boundary);
             }
@@ -254,7 +272,7 @@ impl<'a> Support<'a> {
         }
         if let Some(blend) = carriers.blend(attr) {
             let Some(ball) =
-                RollingBall::resolve(ctx, carriers, blend, centre, Reach::Whole, bounds.deeper())?
+                RollingBall::resolve(ctx, carriers, blend, centre, bounds.deeper())?
             else {
                 return Ok(None);
             };
@@ -270,7 +288,6 @@ impl<'a> Support<'a> {
                 pair.intersection,
                 0.0,
                 centre,
-                Reach::Whole,
                 bounds.deeper(),
             )?
             else {
@@ -632,7 +649,6 @@ impl<'a> RollingBall<'a> {
         carriers: &'a CarrierIndex,
         blend: &BlendCarrier,
         near: Point3,
-        reach: Reach,
         bounds: Bounds,
     ) -> Result<Option<Self>, CodecError> {
         let supports = blend.supports.map(|support| match support {
@@ -658,13 +674,12 @@ impl<'a> RollingBall<'a> {
         spine: u16,
         radius: f64,
         near: Point3,
-        reach: Reach,
         bounds: Bounds,
     ) -> Result<Option<Self>, CodecError> {
         let Some(mut points) = spine_points(ctx, carriers, spine, near)? else {
             return Ok(None);
         };
-        if reach == Reach::Near {
+        if bounds.reach == Reach::Near {
             let nearest = (0..points.len())
                 .min_by(|left, right| {
                     points[*left]
@@ -1111,8 +1126,8 @@ pub(super) fn cross_section(
     if low.1 > high.1 {
         std::mem::swap(&mut low, &mut high);
     }
-    let found = within_work(ctx, carriers, |bounds| {
-        let ball = RollingBall::resolve(ctx, carriers, blend, low.0, Reach::Near, bounds)?;
+    let found = within_work(ctx, carriers, Reach::Near, |bounds| {
+        let ball = RollingBall::resolve(ctx, carriers, blend, low.0, bounds)?;
         match ball {
             Some(ball) => ball.holds(ctx, low.0, AGREEMENT_MM),
             None => Ok(None),
