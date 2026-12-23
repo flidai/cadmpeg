@@ -40,6 +40,7 @@ struct Record {
     attr: u16,
     surface: u16,
     curve: u16,
+    marker: u8,
 }
 
 fn record_at(bytes: &[u8], offset: usize) -> Option<Record> {
@@ -47,7 +48,8 @@ fn record_at(bytes: &[u8], offset: usize) -> Option<Record> {
         return None;
     }
     let body = offset + 2 + usize::from(bytes.get(offset + 2) == Some(&0xff));
-    if !matches!(bytes.get(body + record::MARKER), Some(0x2b | 0x2d)) {
+    let marker = *bytes.get(body + record::MARKER)?;
+    if !matches!(marker, 0x2b | 0x2d) {
         return None;
     }
     let attr = View::u16_be_at(bytes, body + record::ATTR)?;
@@ -63,6 +65,7 @@ fn record_at(bytes: &[u8], offset: usize) -> Option<Record> {
             attr,
             surface,
             curve,
+            marker,
         })
 }
 
@@ -106,7 +109,7 @@ pub(super) fn scan(
         ctx.push_vec(
             &mut out,
             CurveCarrier {
-                marker: None,
+                marker: Some(found.marker),
                 attr: found.attr,
                 offset: found.offset,
                 end: found.end,

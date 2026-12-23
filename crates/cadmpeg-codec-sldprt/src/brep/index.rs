@@ -243,15 +243,29 @@ impl CarrierIndex {
 }
 
 impl CarrierIndex {
-    /// Turn each exact compact curve toward its owning edge, as `markers` reads the stored
+    /// Turn each curve toward its owning edge, as `markers` reads the stored
     /// orientation marker. Patching reads the stored form, so only a decode applies this.
-    pub(super) fn into_edge_oriented(mut self, markers: super::CurveMarkers) -> Self {
+    pub(super) fn into_edge_oriented(
+        mut self,
+        ctx: &DecodeContext<'_>,
+        markers: super::CurveMarkers,
+    ) -> Result<Self, cadmpeg_core::CodecError> {
         for curve in self.curves.values_mut() {
-            if let IndexedCurve::Exact(carrier) = curve {
-                *carrier = carrier.clone().into_edge_oriented(markers);
+            match curve {
+                IndexedCurve::Exact(carrier) => {
+                    carrier.orient_to_edge(ctx, markers)?;
+                }
+                IndexedCurve::Derived(intersection) => {
+                    if intersection.carrier.orient_to_edge(ctx, markers)? {
+                        // The support-UV rows belong to the chart points.
+                        for row in intersection.support_data.support_uv.iter_mut().flatten() {
+                            row.reverse();
+                        }
+                    }
+                }
             }
         }
-        self
+        Ok(self)
     }
 }
 
@@ -279,7 +293,7 @@ pub(super) fn scan_carriers(
     body: &[u8],
     markers: super::CurveMarkers,
 ) -> Result<CarrierIndex, cadmpeg_core::CodecError> {
-    Ok(scan_carriers_stored(ctx, body)?.into_edge_oriented(markers))
+    scan_carriers_stored(ctx, body)?.into_edge_oriented(ctx, markers)
 }
 
 /// Scan the carriers with the stored parameter direction of every curve.

@@ -132,7 +132,8 @@ fn chart_parameter(
 
 /// The part of an intersection chart between two bounds, each an exact curve
 /// point and its stored parameter. The bounds replace the chart ends, as the
-/// terminators do for the whole curve.
+/// terminators do for the whole curve. The returned range runs from the first
+/// bound to the second.
 fn bounded_intersection(
     ctx: &DecodeContext<'_>,
     source: &IntersectionCarrier,
@@ -187,7 +188,11 @@ fn bounded_intersection(
             .map(|curve| {
                 (
                     CurveGeometry::Solved(SolvedCurveGeometry::Nurbs(curve)),
-                    [first, last],
+                    if bounds[0].1 <= bounds[1].1 {
+                        [first, last]
+                    } else {
+                        [last, first]
+                    },
                 )
             }),
     )
@@ -259,7 +264,7 @@ pub(super) fn scan(
             ctx.reserve_vec(&mut out, 1, "collect Parasolid subset curves")?;
             out.push(IndexedCurve::Derived(IntersectionCarrier {
                 carrier: CurveCarrier {
-                    marker: None,
+                    marker: bytes.get(marker_at).copied(),
                     attr,
                     offset: off,
                     end: end_offset,
@@ -288,7 +293,7 @@ pub(super) fn scan(
             geometry.try_clone_for_decode(ctx, "copy Parasolid subset curve lanes")?;
         ctx.reserve_vec(&mut out, 1, "collect Parasolid subset curves")?;
         out.push(IndexedCurve::Exact(CurveCarrier {
-            marker: None,
+            marker: bytes.get(marker_at).copied(),
             attr,
             offset: off,
             end: end_offset,

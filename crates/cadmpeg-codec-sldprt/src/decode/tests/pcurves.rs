@@ -539,7 +539,8 @@ fn linear_nurbs_surface_boundary_gets_affine_line_pcurve() {
             .find(|edge| edge.curve().is_some_and(|id| id.as_str().ends_with("#192")))
             .and_then(cadmpeg_ir::topology::Edge::param_range)
             .map(cadmpeg_ir::units::FiniteVector::get),
-        Some([0.0, 1000.0])
+        // The wrapper's marker states that it runs against its edge.
+        Some([-1000.0, 0.0])
     );
     assert!(
         cadmpeg_ir::validate_neutral(result.ir(), result.report().losses.clone())

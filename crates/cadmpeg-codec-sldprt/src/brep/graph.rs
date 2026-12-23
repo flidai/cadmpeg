@@ -1818,7 +1818,7 @@ pub(crate) fn decode_bodies_in(
                 counts[2] += usize::from(over_16_bits);
             }
         }
-        carriers.merge_missing(ctx, scanned.into_edge_oriented(hosting.markers))?;
+        carriers.merge_missing(ctx, scanned.into_edge_oriented(ctx, hosting.markers)?)?;
         let curve_attrs = carriers.curve_attrs(ctx)?;
         let scanned_tables = if hosting.rules {
             topology::scan_hosted_with_curve_attrs_excluding(

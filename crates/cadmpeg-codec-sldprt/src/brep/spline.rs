@@ -13,7 +13,7 @@ use cadmpeg_ir::report::loss::LossNote;
 
 use cadmpeg_core::decode::{index_from_u32, DecodeContext, View};
 
-use super::{CurveCarrier, SurfaceCarrier, LEN_TO_MM};
+use super::{CurveCarrier, CurveMarkers, SurfaceCarrier, DELTAS_MARKER_OFFSET, LEN_TO_MM};
 
 use crate::layout::bspline_array_header as arr_hdr;
 use crate::layout::bspline_compact_array_header as compact_arr;
@@ -477,14 +477,26 @@ fn scan_descriptors(
     Ok(out)
 }
 
+/// The descriptor that the `00 86` record names, and the record's orientation marker. A record
+/// without the marker layout names its descriptor in one of its first cells.
 fn curve_descriptor<'a>(
     bytes: &[u8],
     attr_at: usize,
     descriptors: &'a HashMap<u16, CurveDescriptor>,
-) -> Option<&'a CurveDescriptor> {
-    (attr_at + 2..(attr_at + 24).min(bytes.len().checked_sub(1).map_or(0, |end| end)))
-        .filter_map(|at| View::u16_be_at(bytes, at))
-        .find_map(|reference| descriptors.get(&reference))
+) -> Option<(&'a CurveDescriptor, Option<u8>)> {
+    let at = |at| descriptors.get(&View::u16_be_at(bytes, at)?);
+    // The descriptor reference follows the orientation marker, in the partition or the deltas
+    // framing. An earlier cell can hold the same number by chance, so the marker goes first.
+    for offset in [analytic::MARKER, DELTAS_MARKER_OFFSET] {
+        let marker = bytes.get(attr_at + offset).copied();
+        if let (Some(marker @ (0x2b | 0x2d)), Some(descriptor)) = (marker, at(attr_at + offset + 1))
+        {
+            return Some((descriptor, Some(marker)));
+        }
+    }
+    (attr_at + 2..attr_at + 24)
+        .find_map(at)
+        .map(|descriptor| (descriptor, None))
 }
 
 /// Expand a compressed knot vector by its per-value multiplicities, refusing
@@ -947,6 +959,9 @@ fn homogeneous_grid_poles(
 }
 
 /// Patch retained curve pole and knot arrays without changing their storage shape.
+///
+/// `old` and `new` run along the owning edge, as a decode returns them. A record whose marker
+/// states the opposite direction keeps its marker, and its arrays take the reversed curve.
 pub(crate) fn patch_nurbs_curve(
     ctx: &DecodeContext<'_>,
     bytes: &mut [u8],
@@ -963,7 +978,7 @@ pub(crate) fn patch_nurbs_curve(
         return Ok(None);
     }
     let (old_unique, old_mult) = unique_knots(ctx, old.knots())?;
-    let (new_unique, new_mult) = unique_knots(ctx, new.knots())?;
+    let (mut new_unique, new_mult) = unique_knots(ctx, new.knots())?;
     if old_mult != new_mult || old_unique.len() != new_unique.len() {
         return Ok(None);
     }
@@ -974,7 +989,7 @@ pub(crate) fn patch_nurbs_curve(
         p += 1;
     }
     let descriptors = scan_curve_descriptors(ctx, bytes)?;
-    let Some(descriptor) = curve_descriptor(bytes, p, &descriptors) else {
+    let Some((descriptor, marker)) = curve_descriptor(bytes, p, &descriptors) else {
         return Ok(None);
     };
     if descriptor.degree != old.degree()
@@ -983,7 +998,12 @@ pub(crate) fn patch_nurbs_curve(
     {
         return Ok(None);
     }
-    let Some(poles) = homogeneous_poles(ctx, new.pole_rows(), scale)? else {
+    let mut stored = new.clone();
+    if marker == CurveMarkers::SolidWorks.against_edge() {
+        stored.reverse_parameterization(ctx)?;
+        (new_unique, _) = unique_knots(ctx, stored.knots())?;
+    }
+    let Some(poles) = homogeneous_poles(ctx, stored.pole_rows(), scale)? else {
         return Ok(None);
     };
     if patch_f64_array(ctx, bytes, 0x2d, descriptor.control_attr, &poles)?.is_none() {
@@ -1139,7 +1159,7 @@ pub(crate) fn scan_curve_carriers(
         let Some(attr) = View::u16_be_at(bytes, p) else {
             continue;
         };
-        let Some(descriptor) = curve_descriptor(bytes, p, &descriptors) else {
+        let Some((descriptor, marker)) = curve_descriptor(bytes, p, &descriptors) else {
             continue;
         };
         let Some(control) = arrays.f64s.get(&descriptor.control_attr) else {
@@ -1231,7 +1251,7 @@ pub(crate) fn scan_curve_carriers(
         };
         ctx.reserve_map(&mut out, 1, "collect Parasolid curve carriers")?;
         out.entry(attr).or_insert(CurveCarrier {
-            marker: None,
+            marker,
             attr,
             offset: off,
             end: off + 2,

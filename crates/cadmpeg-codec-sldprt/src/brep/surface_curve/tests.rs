@@ -17,7 +17,7 @@ fn surface_curve(original: u16, tolerance: f64) -> Vec<u8> {
     for _ in 0..5 {
         be16(&mut bytes, 1);
     }
-    bytes.push(0x2b);
+    bytes.push(0x2d);
     be16(&mut bytes, 30);
     be16(&mut bytes, 41);
     be16(&mut bytes, original);
