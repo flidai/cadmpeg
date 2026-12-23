@@ -99,7 +99,10 @@ fn vertices(
         .filter(|face| face.surface == surface.id)
         .flat_map(|face| face.loops.iter())
         .filter_map(|id| out.loops.iter().find(|ring| ring.id == *id));
-    for coedge in rings.flat_map(cadmpeg_ir::topology::Loop::coedges).take(MAX_VERTICES) {
+    for coedge in rings
+        .flat_map(cadmpeg_ir::topology::Loop::coedges)
+        .take(MAX_VERTICES)
+    {
         let point = out
             .coedges
             .iter()

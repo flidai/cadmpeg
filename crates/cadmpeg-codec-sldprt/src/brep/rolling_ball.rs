@@ -124,9 +124,7 @@ pub(super) fn face_surface(
         }
         // An analytic spine is followed from a vertex, which must not be where the blend runs out.
         for near in boundary.iter().step_by(2).take(MAX_BLEND_STARTS) {
-            if let Some(mut ball) =
-                RollingBall::resolve(ctx, carriers, blend, *near, bounds)?
-            {
+            if let Some(mut ball) = RollingBall::resolve(ctx, carriers, blend, *near, bounds)? {
                 return ball.surface(ctx, boundary);
             }
         }
@@ -271,8 +269,7 @@ impl<'a> Support<'a> {
             return Ok(found);
         }
         if let Some(blend) = carriers.blend(attr) {
-            let Some(ball) =
-                RollingBall::resolve(ctx, carriers, blend, centre, bounds.deeper())?
+            let Some(ball) = RollingBall::resolve(ctx, carriers, blend, centre, bounds.deeper())?
             else {
                 return Ok(None);
             };
@@ -564,7 +561,11 @@ fn spine_points(
     let mut points = Vec::new();
     let (centre, frame, radii) = match spine {
         SolvedCurveGeometry::Nurbs(spine) => {
-            let steps = if spine.degree() == 1 { 1 } else { SPINE_STEPS.len() };
+            let steps = if spine.degree() == 1 {
+                1
+            } else {
+                SPINE_STEPS.len()
+            };
             let most = spine.pole_count().saturating_mul(steps);
             if most > MAX_STATIONS {
                 return Ok(None);
@@ -655,15 +656,7 @@ impl<'a> RollingBall<'a> {
             BlendSupportRef::Surface(attr) | BlendSupportRef::Pair(attr) => attr,
         });
         let radius = blend.signed_radius.abs();
-        Self::on_spine(
-            ctx,
-            carriers,
-            supports,
-            blend.spine,
-            radius,
-            near,
-            bounds,
-        )
+        Self::on_spine(ctx, carriers, supports, blend.spine, radius, near, bounds)
     }
 
     fn on_spine(
