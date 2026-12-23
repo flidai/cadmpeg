@@ -1360,7 +1360,7 @@ mod tests {
     use super::{
         parse_bridge, parse_point, parse_vertex_use, patch_point, patch_point_values, scan,
         scan_deltas_with_curve_attrs_excluding, scan_with_curve_attrs_excluding, EdgeReferences,
-        MAGIC,
+        Point, Tables, MAGIC,
     };
     use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodePolicy, ResourceDimension};
     use cadmpeg_ir::topology::Sense;

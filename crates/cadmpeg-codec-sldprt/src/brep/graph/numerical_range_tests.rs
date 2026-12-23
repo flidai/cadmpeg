@@ -231,6 +231,46 @@ fn numerical_0922b_sphere_circle_frames() {
     }
 }
 #[test]
+fn a_meridian_arc_keeps_its_latitudes_between_the_poles() {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    // The circle runs from the north pole through the meridian at -90 degrees.
+    for (range, crosses_a_pole) in [
+        ([0.0, PI], false),
+        ([PI, TAU], false),
+        ([-PI, 0.0], false),
+        ([PI + 0.2, PI + 0.9], false),
+        ([5.0 * PI, 5.0 * PI + 1.0], false),
+        ([PI - 0.5, PI + 0.5], true),
+        ([0.0, TAU], true),
+    ] {
+        let mut out = sphere_fixture(
+            Point3::new(0., 0., 0.),
+            Vector3::new(1., 0., 0.),
+            Vector3::new(0., 0., 1.),
+        );
+        let curve = out.curves[0].id.clone();
+        out.edges[0].carrier = EdgeCarrier::new(Some(curve), Some(range)).unwrap();
+        derive_sphere(&mut out);
+        let latitudes = range.map(|t| {
+            cadmpeg_ir::eval::decode::pcurve_uv(
+                cadmpeg_ir::eval::admission::EvaluationAdmission::Standard,
+                &out.pcurves[0].geometry,
+                t,
+            )
+            .unwrap()
+            .v
+        });
+        assert_eq!(
+            latitudes.iter().any(|v| v.abs() > FRAC_PI_2 + 1.0e-9),
+            crosses_a_pole,
+            "{range:?} {latitudes:?}"
+        );
+        for t in [range[0], 0.5 * (range[0] + range[1]), range[1]] {
+            assert!(error_at(&out, t) < 1.0e-12, "{range:?} at {t}");
+        }
+    }
+}
+#[test]
 fn numerical_0922b_sphere_rejects_offset_circle() {
     let mut out = sphere_fixture(
         Point3::new(10., 0., 0.),

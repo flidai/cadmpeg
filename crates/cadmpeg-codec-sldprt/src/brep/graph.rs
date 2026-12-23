@@ -5322,6 +5322,54 @@ fn sphere_latitude(height: f64, radius: f64) -> Option<f64> {
     Some(sine.asin())
 }
 
+/// Origin and direction of the parameter line of a great circle through the
+/// poles, where `longitude` and `phase + t` state it on one half.
+///
+/// A great circle covers two meridians half a turn apart. Latitudes end at the
+/// poles, so an arc on the far half is stated on its own meridian, where the
+/// latitude falls as the parameter rises. An arc that crosses a pole lies on
+/// both and keeps the first form.
+fn meridian_line(
+    longitude: f64,
+    phase: f64,
+    range: Option<[f64; 2]>,
+) -> (cadmpeg_ir::math::Point2, cadmpeg_ir::math::Point2) {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let near = (
+        cadmpeg_ir::math::Point2::new(longitude, phase),
+        cadmpeg_ir::math::Point2::new(0.0, 1.0),
+    );
+    let Some([start, end]) = range else {
+        return near;
+    };
+    let middle = phase + 0.5 * (start + end);
+    let turns = (middle / TAU).round() * TAU;
+    let from_equator = middle - turns;
+    let half_arc = 0.5 * (end - start).abs();
+    let inside = |latitude: f64| latitude.abs() + half_arc <= FRAC_PI_2 + EPS_AXIS_ALIGNMENT;
+    if inside(from_equator) {
+        return (
+            cadmpeg_ir::math::Point2::new(longitude, phase - turns),
+            near.1,
+        );
+    }
+    let half_turn = PI.copysign(from_equator);
+    if inside(half_turn - from_equator) {
+        return (
+            cadmpeg_ir::math::Point2::new(
+                if longitude > 0.0 {
+                    longitude - PI
+                } else {
+                    longitude + PI
+                },
+                half_turn + turns - phase,
+            ),
+            cadmpeg_ir::math::Point2::new(0.0, -1.0),
+        );
+    }
+    near
+}
+
 fn derive_spherical_pcurves(
     ctx: &DecodeContext<'_>,
     out: &mut Brep,
@@ -5428,9 +5476,10 @@ fn derive_spherical_pcurves(
             };
             let longitude = equator.dot(tangent).atan2(equator.dot(u_reference));
             let phase = reference.dot(v_reference).atan2(reference.dot(equator));
-            (
-                cadmpeg_ir::math::Point2::new(longitude, phase),
-                cadmpeg_ir::math::Point2::new(0.0, 1.0),
+            meridian_line(
+                longitude,
+                phase,
+                edge.param_range().map(cadmpeg_ir::units::FiniteVector::get),
             )
         } else {
             continue;
