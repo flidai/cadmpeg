@@ -1630,10 +1630,11 @@ fn header_body<'a>(
     })
 }
 
-/// Decode one parsed Parasolid stream into B-rep arenas.
+/// Decode one parsed Parasolid stream of a sketch into B-rep arenas.
 ///
 /// `stream` names the provenance stream recorded in [`Brep::annotations`].
-/// The stream is a `SolidWorks` stream.
+/// The stream is a `SolidWorks` stream. Its loops are sketch profiles, which bound no oriented
+/// face, so they keep the order of [`topology`].
 pub(crate) fn decode(
     ctx: &DecodeContext<'_>,
     payload: &[u8],
@@ -1868,6 +1869,10 @@ pub(crate) fn decode_bodies_in(
         &typed_facts,
         (stream, hosting),
     )?;
+    // The Solid Edge codec reverses a hosted model itself, together with its edges.
+    if !hosting.rules {
+        reverse_traversal(ctx, &mut brep)?;
+    }
     brep.stats.admitted_by_reference = admitted;
     if hosting.diagnostics {
         brep.stats.diagnostics.carrier_keys = carriers.sorted_keys(ctx)?;
@@ -3549,9 +3554,6 @@ fn decode_graph(
                 identity,
             });
         }
-    }
-    if face_senses_are_solved(hosted) {
-        solve_face_orientation(ctx, &mut out)?;
     }
     synthesize_cylinder_seams(ctx, &mut out, &mut annotations, &source_stream)?;
     synthesize_sphere_seams(ctx, &mut out, &mut annotations, &source_stream)?;
@@ -7551,147 +7553,48 @@ fn derives_pcurves(hosted: bool) -> bool {
     !hosted
 }
 
-/// Whether the face senses are replaced by the ones that the coedge senses of each connected shell
-/// imply. That rule is for the `SolidWorks` streams. On a hosted Solid Edge stream it gave every
-/// face of a shell one sense (all faces forward in each of the five open documents tried), while the
-/// senses the face records state agree with the side found from the edges for 98.5 percent of the
-/// planar faces of the models that match their stored volume. The hosted path keeps the record's
-/// own sense.
-fn face_senses_are_solved(hosted: bool) -> bool {
-    !hosted
-}
-
-fn solve_face_orientation(
+/// Run every loop the other way.
+///
+/// The topology reader follows a coedge ring against its direction and takes the vertex where a
+/// coedge ends as the vertex where it starts, so its loops run clockwise about the normal that
+/// the face record states. Reversing each ring and each coedge sense makes a loop run
+/// anticlockwise. The edges keep their ends and curves. The head of each ring stays its head.
+fn reverse_traversal(
     ctx: &DecodeContext<'_>,
     out: &mut Brep,
 ) -> Result<(), cadmpeg_core::CodecError> {
-    {
-        let mut copied_storage =
-            ctx.reserve_scoped(0, "SLDPRT face orientation identity storage")?;
-        copied_storage.with_storage(|| {
-            let mut loop_faces = HashMap::new();
-            for lp in &out.loops {
-                ctx.admit_hash_map_entry(
-                    &mut loop_faces,
-                    &lp.id,
-                    "index oriented Parasolid loops",
-                )?;
-                loop_faces.insert(
-                    lp.id
-                        .try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?,
-                    lp.face
-                        .try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?,
-                );
-            }
-            let mut uses: HashMap<EdgeId, Vec<(FaceId, bool)>> = HashMap::new();
-            for coedge in &out.coedges {
-                ctx.charge_work(1, "orient Parasolid face uses")?;
-                if let Some(face) = loop_faces.get(&coedge.owner_loop) {
-                    ctx.admit_hash_map_entry(
-                        &mut uses,
-                        &coedge.edge,
-                        "index Parasolid edge face uses",
-                    )?;
-                    let edge_uses = uses
-                        .entry(
-                            coedge
-                                .edge
-                                .try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?,
-                        )
-                        .or_default();
-                    ctx.reserve_vec(edge_uses, 1, "collect Parasolid edge face uses")?;
-                    edge_uses.push((
-                        face.try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?,
-                        coedge.sense == Sense::Reversed,
-                    ));
-                }
-            }
-            let mut adjacency: HashMap<FaceId, Vec<(FaceId, bool)>> = HashMap::new();
-            for edge_uses in uses.values().filter(|uses| uses.len() == 2) {
-                let (a, a_reversed) = &edge_uses[0];
-                let (b, b_reversed) = &edge_uses[1];
-                let parity = *a_reversed == *b_reversed;
-                for (face, neighbor) in [(a, b), (b, a)] {
-                    ctx.admit_hash_map_entry(
-                        &mut adjacency,
-                        face,
-                        "index Parasolid face adjacency",
-                    )?;
-                    let neighbors = adjacency
-                        .entry(face.try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?)
-                        .or_default();
-                    ctx.reserve_vec(neighbors, 1, "collect Parasolid face adjacency")?;
-                    neighbors.push((
-                        neighbor.try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?,
-                        parity,
-                    ));
-                }
-            }
-            let mut initial = HashMap::new();
-            for face in &out.faces {
-                ctx.admit_hash_map_entry(
-                    &mut initial,
-                    &face.id,
-                    "index initial Parasolid face senses",
-                )?;
-                initial.insert(
-                    face.id
-                        .try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?,
-                    face.sense == Sense::Reversed,
-                );
-            }
-            let mut solved = HashMap::new();
-            for face in &out.faces {
-                let root = face
-                    .id
-                    .try_clone_for_decode(ctx, "SLDPRT orientation root identity")?;
-                ctx.charge_work(1, "solve Parasolid face senses")?;
-                if solved.contains_key(&root) {
-                    continue;
-                }
-                ctx.admit_hash_map_entry(&mut solved, &root, "track solved Parasolid face senses")?;
-                solved.insert(
-                    root.try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?,
-                    initial[&root],
-                );
-                let mut pending = Vec::new();
-                ctx.reserve_vec(&mut pending, 1, "walk Parasolid face senses")?;
-                pending.push(root);
-                while let Some(face) = pending.pop() {
-                    ctx.charge_work(1, "walk Parasolid face senses")?;
-                    let sense = solved[&face];
-                    for (neighbor, parity) in adjacency.get(&face).into_iter().flatten() {
-                        ctx.charge_work(1, "walk Parasolid face adjacency")?;
-                        if !solved.contains_key(neighbor) {
-                            ctx.admit_hash_map_entry(
-                                &mut solved,
-                                neighbor,
-                                "track solved Parasolid face senses",
-                            )?;
-                            solved.insert(
-                                neighbor
-                                    .try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?,
-                                sense ^ parity,
-                            );
-                            ctx.reserve_vec(&mut pending, 1, "walk Parasolid face senses")?;
-                            pending.push(
-                                neighbor
-                                    .try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?,
-                            );
-                        }
-                    }
-                }
-            }
-            for face in &mut out.faces {
-                face.sense = if solved.get(&face.id).copied().unwrap_or(false) {
-                    Sense::Reversed
-                } else {
-                    Sense::Forward
-                };
-            }
-            Ok(())
-        })
+    ctx.charge_work(
+        u64_from_index(out.coedges.len()),
+        "reverse Parasolid coedges",
+    )?;
+    for coedge in &mut out.coedges {
+        coedge.sense = match coedge.sense {
+            Sense::Forward => Sense::Reversed,
+            Sense::Reversed => Sense::Forward,
+        };
     }
+    for lp in &mut out.loops {
+        let cadmpeg_ir::topology::LoopBoundary::Ring(ring) = &lp.boundary else {
+            continue;
+        };
+        let members = ring.coedges();
+        ctx.charge_work(u64_from_index(members.len()), "reverse Parasolid loops")?;
+        let mut reversed = Vec::new();
+        ctx.reserve_vec(&mut reversed, members.len(), "reverse Parasolid loop ring")?;
+        for coedge in members.iter().take(1).chain(members.iter().skip(1).rev()) {
+            reversed.push(coedge.try_clone_for_decode(ctx, "SLDPRT decoded identity copy")?);
+        }
+        // No ring of this decoder has a vertex use.
+        let ring = cadmpeg_ir::topology::LoopRing::new(ctx, reversed, Vec::new())
+            .map_err(cadmpeg_core::CodecError::from)?
+            .map_err(|error| {
+                cadmpeg_core::CodecError::malformed(format_args!(
+                    "reversed loop ring is invalid: {error}"
+                ))
+            })?;
+        lp.boundary = cadmpeg_ir::topology::LoopBoundary::Ring(ring);
+    }
+    Ok(())
 }
 
 fn synthesize_cylinder_seams(
@@ -9612,75 +9515,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_edge_coedge_parity_orients_connected_faces() {
-        use cadmpeg_ir::ids::{CoedgeId, EdgeId, FaceId, LoopId, ShellId, SurfaceId};
-        use cadmpeg_ir::topology::{Coedge, Face, Loop, Sense};
-
-        let face = |id: &str, lp: &str| Face {
-            id: FaceId::mint(format!("test:model:entity#{id}")).expect("identity grammar"),
-            shell: ShellId::mint("test:model:entity#shell").expect("identity grammar"),
-            surface: SurfaceId::mint(format!("test:model:entity#surface-{id}"))
-                .expect("identity grammar"),
-            sense: Sense::Forward,
-            loops: cadmpeg_ir::topology::FaceLoops::unspecified(vec![LoopId::mint(format!(
-                "test:model:entity#{lp}"
-            ))
-            .expect("identity grammar")]),
-            name: None,
-            color: None,
-            tolerance: None,
-        };
-        let lp = |id: &str, face: &str, coedge: &str| Loop {
-            id: LoopId::mint(format!("test:model:entity#{id}")).expect("identity grammar"),
-            face: FaceId::mint(format!("test:model:entity#{face}")).expect("identity grammar"),
-            boundary: cadmpeg_ir::topology::LoopBoundary::Ring(
-                cadmpeg_ir::topology::LoopRing::new(
-                    &cadmpeg_test_support::service_decode_context(),
-                    vec![CoedgeId::mint(format!("test:model:entity#{coedge}"))
-                        .expect("identity grammar")],
-                    Vec::new(),
-                )
-                .expect("fixture ring admission")
-                .expect("valid loop ring"),
-            ),
-        };
-        let coedge = |id: &str, lp: &str, radial: &str, sense| Coedge {
-            id: CoedgeId::mint(format!("test:model:entity#{id}")).expect("identity grammar"),
-            owner_loop: LoopId::mint(format!("test:model:entity#{lp}")).expect("identity grammar"),
-            edge: EdgeId::mint("test:model:entity#edge").expect("identity grammar"),
-            radial_next: CoedgeId::mint(format!("test:model:entity#{radial}"))
-                .expect("identity grammar"),
-            sense,
-            use_curve: None,
-            pcurves: Vec::new(),
-        };
-        let mut brep = super::Brep {
-            faces: vec![face("face-a", "loop-a"), face("face-b", "loop-b")],
-            loops: vec![
-                lp("loop-a", "face-a", "coedge-a"),
-                lp("loop-b", "face-b", "coedge-b"),
-            ],
-            coedges: vec![
-                coedge("coedge-a", "loop-a", "coedge-b", Sense::Forward),
-                coedge("coedge-b", "loop-b", "coedge-a", Sense::Forward),
-            ],
-            ..Default::default()
-        };
-
-        with_test_context(|ctx| super::solve_face_orientation(ctx, &mut brep))
-            .expect("orient first face pair");
-        assert_eq!(brep.faces[0].sense, Sense::Forward);
-        assert_eq!(brep.faces[1].sense, Sense::Reversed);
-
-        brep.faces[1].sense = Sense::Reversed;
-        brep.coedges[1].sense = Sense::Reversed;
-        with_test_context(|ctx| super::solve_face_orientation(ctx, &mut brep))
-            .expect("orient reversed face pair");
-        assert_eq!(brep.faces[0].sense, Sense::Forward);
-        assert_eq!(brep.faces[1].sense, Sense::Forward);
-    }
-
-    #[test]
     fn geometry_free_stream_does_not_report_synthetic_body_grouping() {
         let arena = cadmpeg_core::decode::DecodeArena::new();
         let (ctx, _) = cadmpeg_core::decode::DecodeContext::from_root_bytes(
@@ -10569,5 +10403,7 @@ mod numerical_range_tests;
 #[cfg(test)]
 mod evaluation_admission_tests;
 
+#[cfg(test)]
+mod orientation_tests;
 #[cfg(test)]
 mod seam_range_tests;

@@ -519,9 +519,8 @@ fn face_senses_of(body: &[u8]) -> Vec<cadmpeg_ir::topology::Sense> {
 #[test]
 fn a_hosted_stream_keeps_the_face_senses_of_its_records() {
     use cadmpeg_ir::topology::Sense;
-    // The coedge senses place the two faces on the same side. The SolidWorks rule rewrites the
-    // senses to agree with that, which would make both forward; a hosted stream keeps what its
-    // face records say.
+    // The coedge senses place the two faces on the same side. The faces keep what their records
+    // say all the same.
     assert_eq!(
         face_senses_of(&two_triangle_body(true)),
         [Sense::Forward, Sense::Reversed]

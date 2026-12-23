@@ -1420,7 +1420,8 @@ fn source_less_lanes(
         )?;
         append_generated_sketch_markers(ir, sketch, &mut payload)?;
         let sketch_ir = sketch_brep(ir, sketch)?;
-        let body = crate::writer::brep_body(&sketch_ir, 0.001, false)?;
+        let body =
+            crate::writer::brep_body(&sketch_ir, 0.001, false, crate::writer::BodyUse::Sketch)?;
         payload.extend(crate::writer::parasolid_stream_named(
             &body,
             "SCH_SW_33103_11000",

@@ -175,7 +175,7 @@ pub(crate) fn write_semantic_with_records(
             .bodies
             .iter()
             .any(|body| body.kind == BodyKind::Sheet);
-        let body = brep_body(ir, length_scale, schema_32001)?;
+        let body = brep_body(ir, length_scale, schema_32001, BodyUse::Model)?;
         let schema = if schema_32001 {
             "SCH_SW_32001_11000"
         } else {
@@ -882,7 +882,7 @@ fn configuration_partitions(
                 .bodies
                 .iter()
                 .any(|body| body.kind == BodyKind::Sheet);
-            let body = brep_body(&subset, length_scale, schema_32001)?;
+            let body = brep_body(&subset, length_scale, schema_32001, BodyUse::Model)?;
             let schema = if schema_32001 {
                 "SCH_SW_32001_11000"
             } else {
@@ -2684,10 +2684,22 @@ fn material_payload(name: &str, color: Color) -> Result<Vec<u8>, CodecError> {
     Ok(out)
 }
 
+/// What a written Parasolid body holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyUse {
+    /// Oriented faces. A coedge record names its next and its previous coedge and the vertex
+    /// where it ends, and its loop runs anticlockwise about the face normal.
+    Model,
+    /// The profiles of a sketch, which [`crate::brep::graph::decode`] reads in the order of the
+    /// previous links, with the vertex of a coedge as its start.
+    Sketch,
+}
+
 pub(crate) fn brep_body(
     ir: &CadIr,
     length_scale: f64,
     schema_32001: bool,
+    body_use: BodyUse,
 ) -> Result<Vec<u8>, CodecError> {
     if let Some(body) = ir
         .model
@@ -2700,6 +2712,25 @@ pub(crate) fn brep_body(
             body.kind, body.id
         )));
     }
+    // The stored direction of an edge comes from a coedge with the forward marker. On a model it
+    // runs against the neutral edge, so the forward marker belongs to a reversed coedge. An edge
+    // that has none is stored in its neutral direction.
+    let mut kept_edges: HashSet<_> = match body_use {
+        BodyUse::Model => ir.model.edges.iter().map(|edge| &edge.id).collect(),
+        BodyUse::Sketch => HashSet::new(),
+    };
+    for coedge in &ir.model.coedges {
+        if coedge.sense == Sense::Reversed {
+            kept_edges.remove(&coedge.edge);
+        }
+    }
+    let kept_curves: HashSet<_> = ir
+        .model
+        .edges
+        .iter()
+        .filter(|edge| kept_edges.contains(&edge.id))
+        .filter_map(cadmpeg_ir::topology::Edge::curve)
+        .collect();
     let mut next = 2u16;
     let derived_sphere_seam_curves = ir
         .model
@@ -2800,7 +2831,13 @@ pub(crate) fn brep_body(
             continue;
         }
         let (kind, values) = curve_values(&curve.geometry, length_scale)?;
-        compact(&mut out, kind, curves[&curve.id], &values);
+        // The marker states whether the curve runs along the edge that the reader builds.
+        let marker = if kept_curves.contains(&curve.id) {
+            0x2b
+        } else {
+            0x2d
+        };
+        compact_marked(&mut out, kind, curves[&curve.id], marker, &values);
     }
     let face_owners = ir
         .model
@@ -2873,11 +2910,6 @@ pub(crate) fn brep_body(
             .iter()
             .find(|edge| edge.id == coedge.edge)
             .ok_or_else(|| CodecError::Malformed("coedge references missing edge".into()))?;
-        let start = if coedge.sense == Sense::Forward {
-            &edge.start
-        } else {
-            &edge.end
-        };
         let (next, previous) = cadmpeg_ir::topology::coedge_ring_neighbors(&ir.model.loops, coedge)
             .ok_or_else(|| {
                 CodecError::malformed(format_args!(
@@ -2885,12 +2917,24 @@ pub(crate) fn brep_body(
                     coedge.id
                 ))
             })?;
+        let ends = match coedge.sense {
+            Sense::Forward => [&edge.start, &edge.end],
+            Sense::Reversed => [&edge.end, &edge.start],
+        };
+        let (links, vertex, forward) = match body_use {
+            BodyUse::Model => (
+                [next, previous],
+                ends[1],
+                coedge.sense == Sense::Reversed || kept_edges.contains(&coedge.edge),
+            ),
+            BodyUse::Sketch => ([previous, next], ends[0], coedge.sense == Sense::Forward),
+        };
         for value in [
             0,
             loops[&coedge.owner_loop],
-            coedges[&previous],
-            coedges[&next],
-            vertices[start],
+            coedges[&links[0]],
+            coedges[&links[1]],
+            vertices[vertex],
             coedges[&coedge.radial_next],
             edges[&coedge.edge],
             0,
@@ -2898,11 +2942,7 @@ pub(crate) fn brep_body(
         ] {
             be16(&mut out, value);
         }
-        out.push(if coedge.sense == Sense::Forward {
-            0x2b
-        } else {
-            0x2d
-        });
+        out.push(if forward { 0x2b } else { 0x2d });
     }
     for lp in &ir.model.loops {
         let face = ir
@@ -4098,17 +4138,22 @@ pub(super) fn surface_reference(geometry: &SolvedSurfaceGeometry) -> cadmpeg_ir:
 }
 
 fn compact(out: &mut Vec<u8>, kind: u8, attr: u16, values: &[f64]) {
+    // A line, circle or ellipse is written in the direction of its edge, which
+    // its marker states as `0x2d`.
+    let marker = if matches!(kind, 0x1e..=0x20) {
+        0x2d
+    } else {
+        0x2b
+    };
+    compact_marked(out, kind, attr, marker, values);
+}
+
+fn compact_marked(out: &mut Vec<u8>, kind: u8, attr: u16, marker: u8, values: &[f64]) {
     tag(out, kind);
     be16(out, attr);
     be32(out, 0);
     out.extend_from_slice(&[0; 10]);
-    // A line, circle or ellipse is written in the direction of its edge, which
-    // its marker states as `0x2d`.
-    out.push(if matches!(kind, 0x1e..=0x20) {
-        0x2d
-    } else {
-        0x2b
-    });
+    out.push(marker);
     for value in values {
         bef64(out, *value);
     }

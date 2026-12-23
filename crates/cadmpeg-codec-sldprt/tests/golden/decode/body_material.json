@@ -33,21 +33,21 @@
           "id": "sldprt:brep:coedge#30",
           "owner_loop": "sldprt:brep:loop#20",
           "radial_next": "sldprt:brep:coedge#30",
-          "sense": "forward"
+          "sense": "reversed"
         },
         {
           "edge": "sldprt:brep:edge#41",
           "id": "sldprt:brep:coedge#31",
           "owner_loop": "sldprt:brep:loop#20",
           "radial_next": "sldprt:brep:coedge#31",
-          "sense": "forward"
+          "sense": "reversed"
         },
         {
           "edge": "sldprt:brep:edge#42",
           "id": "sldprt:brep:coedge#32",
           "owner_loop": "sldprt:brep:loop#20",
           "radial_next": "sldprt:brep:coedge#32",
-          "sense": "forward"
+          "sense": "reversed"
         }
       ],
       "configurations": [
@@ -104,8 +104,8 @@
           "boundary": {
             "coedges": [
               "sldprt:brep:coedge#30",
-              "sldprt:brep:coedge#31",
-              "sldprt:brep:coedge#32"
+              "sldprt:brep:coedge#32",
+              "sldprt:brep:coedge#31"
             ],
             "kind": "ring"
           },

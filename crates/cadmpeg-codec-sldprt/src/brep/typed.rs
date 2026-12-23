@@ -1299,7 +1299,9 @@ mod tests {
                 &DecodeOptions::default(),
             )
             .unwrap();
-        let body = crate::writer::brep_body(decoded.ir(), 0.001, false).unwrap();
+        let body =
+            crate::writer::brep_body(decoded.ir(), 0.001, false, crate::writer::BodyUse::Model)
+                .unwrap();
         let facts = scan(&body, &ctx).expect("typed scan");
 
         assert!(test_has_valid_ownership(&facts));
