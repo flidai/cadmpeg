@@ -9,6 +9,7 @@ use cadmpeg_core::CodecError;
 use cadmpeg_ir::eval::SurfaceSecondPartials;
 use cadmpeg_ir::geometry::nurbs::NurbsSurface;
 use cadmpeg_ir::math::{Point3, Vector3};
+use cadmpeg_ir::scalar::NonZeroReal;
 
 /// The most poles that a parameter has in one direction.
 const MAX_SUPPORT: usize = 16;
@@ -77,8 +78,7 @@ fn basis(knots: &[f64], degree: u32, count: usize, periodic: bool, at: f64) -> O
         count - 1
     } else {
         // The last knot that is not above the parameter opens its span.
-        let above = knots[degree..=count].partition_point(|knot| *knot <= at);
-        degree + above.checked_sub(1).unwrap_or(0)
+        degree + knots[degree + 1..=count].partition_point(|knot| *knot <= at)
     };
     let mut lanes = [[0.0; 3]; MAX_SUPPORT];
     lanes[0][0] = 1.0;
@@ -147,9 +147,7 @@ fn partials(
         let mut lanes = [Sum::default(); 3];
         for (column, of_v) in along_v.lanes.iter().enumerate().take(along_v.count) {
             let at = (along_u.first + row, along_v.first + column);
-            let weight = surface
-                .weight(at.0, at.1)
-                .map_or(1.0, |weight| weight.get());
+            let weight = surface.weight(at.0, at.1).map_or(1.0, NonZeroReal::get);
             let offset = surface.pole(at.0, at.1)?.get().vector_from(origin);
             let pole = Sum {
                 position: [offset.x * weight, offset.y * weight, offset.z * weight],

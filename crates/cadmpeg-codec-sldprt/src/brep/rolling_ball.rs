@@ -91,9 +91,13 @@ fn within_work<T>(
     let share = ctx.policy().limits.max_work_units / BLEND_SHARE;
     let spent = carriers.blend_work.get();
     let before = ctx.work_remaining();
-    let allowance = share.checked_sub(spent).unwrap_or(0).min(BLEND_WORK);
+    let Some(left) = share.checked_sub(spent) else {
+        return Ok(None);
+    };
     // The last share of the session is kept for the rest of the decode.
-    let floor = before.checked_sub(allowance).unwrap_or(0).max(share);
+    let floor = before
+        .checked_sub(left.min(BLEND_WORK))
+        .map_or(share, |floor| floor.max(share));
     if before <= floor {
         return Ok(None);
     }
@@ -103,10 +107,10 @@ fn within_work<T>(
         reach,
     });
     // A sum past the integer range is past the share: no more blends.
-    let used = before.checked_sub(ctx.work_remaining()).unwrap_or(0);
-    carriers
-        .blend_work
-        .set(spent.checked_add(used).unwrap_or(share));
+    let total = before
+        .checked_sub(ctx.work_remaining())
+        .and_then(|used| spent.checked_add(used));
+    carriers.blend_work.set(total.unwrap_or(share));
     result
 }
 
@@ -695,7 +699,9 @@ impl<'a> RollingBall<'a> {
                 })
                 .unwrap_or(0);
             points.truncate(nearest + NEAR_POINTS + 1);
-            points.drain(..nearest.checked_sub(NEAR_POINTS).unwrap_or(0));
+            if let Some(first) = nearest.checked_sub(NEAR_POINTS) {
+                points.drain(..first);
+            }
         }
         let side = |attr| Support::resolve(ctx, carriers, attr, &points, radius, bounds);
         let (Some(first), Some(second)) = (side(supports[0])?, side(supports[1])?) else {
@@ -711,7 +717,9 @@ impl<'a> RollingBall<'a> {
             floor: bounds.floor,
         };
         for index in 0..points.len() {
-            let from = points[index.checked_sub(1).unwrap_or(0)];
+            let from = index
+                .checked_sub(1)
+                .map_or(points[0], |before| points[before]);
             let to = points[(index + 1).min(points.len() - 1)];
             let Some(along) = to.vector_from(from).unit() else {
                 return Ok(None);

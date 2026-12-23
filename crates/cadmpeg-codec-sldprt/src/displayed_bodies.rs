@@ -62,11 +62,11 @@ pub(crate) fn closed_components(
                 let (from, to) = (root(&mut parents, from), root(&mut parents, to));
                 parents[from.max(to)] = from.min(to);
             }
-            let [p, q, r] = corners.map(|corner| {
+            let [first, second, third] = corners.map(|corner| {
                 let point = points[corner].get();
                 cadmpeg_ir::math::Vector3::new(point.x, point.y, point.z)
             });
-            volumes[a] += p.dot(q.cross(r)) / 6.0;
+            volumes[a] += first.dot(second.cross(third)) / 6.0;
         }
     }
     let mut total = ctx.collection_vec(volumes.len(), WORK)?;
