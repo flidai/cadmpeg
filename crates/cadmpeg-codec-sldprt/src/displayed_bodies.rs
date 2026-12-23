@@ -1,104 +1,57 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Bodies that the display lists show and the B-rep does not hold.
 //!
-//! The display lists of a part tessellate every body of the active configuration. A body that is
-//! stored outside the active partition is not in the B-rep, and the shells that are there do not
-//! show that one is absent. The display mesh does: a set of connected triangles that encloses a
-//! volume is a body, or one lump of it.
+//! The display lists of a part tessellate every body of the active configuration, one body record
+//! after the other. A body that is stored outside the active partition is not in the B-rep, and the
+//! shells that are there do not show that one is absent. The body records do.
 
-use std::collections::HashMap;
-
-use cadmpeg_core::decode::{u64_from_index, DecodeContext};
+use cadmpeg_core::decode::{u64_from_index, DecodeContext, View};
 use cadmpeg_core::CodecError;
-use cadmpeg_ir::math::Point3;
-use cadmpeg_ir::tessellation::Tessellation;
 
-/// Mesh vertices in one cell of this size are one vertex. The display coordinates are `f32`
-/// metres, and the tables of adjacent faces repeat the coordinates of their common edge.
-const CELL_MM: f64 = 1.0e-3;
-/// Triangles that enclose less than this volume are no body, in cubic millimetres.
-const MIN_VOLUME: f64 = 1.0e-6;
-const WORK: &str = "count SLDPRT displayed bodies";
+use crate::layout::display_lists_compact_face_header as compact_face;
+use crate::layout::display_lists_extended_face_header as extended_face;
+use crate::tessellation::{descriptor_table_offset, DisplayFace};
 
-/// The number of connected closed surfaces of the display mesh that enclose a volume. A cavity,
-/// whose triangles face inward, is not counted, and neither is a surface with an open edge.
-pub(crate) fn closed_components(
+/// A reference to a class that is already declared has this bit.
+const CLASS_REFERENCE: u16 = 0x8000;
+/// The face class follows the body class and the first body in the numbering of the archive.
+const BODY_BEFORE_FACE: u16 = 2;
+
+/// The number of body records that hold `faces`, which are in the order of `payload`.
+pub(crate) fn count(
     ctx: &DecodeContext<'_>,
-    meshes: &[Tessellation],
+    payload: &[u8],
+    faces: &[DisplayFace],
 ) -> Result<usize, CodecError> {
-    let mut cells = HashMap::<[i64; 3], usize>::new();
-    let mut parents: Vec<usize> = Vec::new();
-    let mut edges = HashMap::<[usize; 2], bool>::new();
-    let mut volumes: Vec<f64> = Vec::new();
-    for mesh in meshes {
-        let size = mesh.mesh().vertex_count() + 3 * mesh.mesh().triangle_count();
-        ctx.charge_work(u64_from_index(size), WORK)?;
-        let points = mesh.mesh().vertices();
-        let mut vertices = ctx.collection_vec(points.len(), WORK)?;
-        for point in &points {
-            let Some(cell) = cell(point.get()) else {
-                return Ok(0);
-            };
-            ctx.admit_hash_map_entry(&mut cells, &cell, WORK)?;
-            let next = parents.len();
-            let vertex = *cells.entry(cell).or_insert(next);
-            if vertex == next {
-                ctx.push_vec(&mut parents, next, WORK)?;
-                ctx.push_vec(&mut volumes, 0.0, WORK)?;
-            }
-            vertices.push(vertex);
-        }
-        for triangle in mesh.mesh().triangles() {
-            let corners = triangle.map(cadmpeg_core::decode::index_from_u32);
-            let [a, b, c] = corners.map(|corner| vertices[corner]);
-            // Strips repeat a vertex to turn. Such a triangle has no area.
-            if a == b || b == c || c == a {
-                continue;
-            }
-            for (from, to) in [(a, b), (b, c), (c, a)] {
-                let edge = [from.min(to), from.max(to)];
-                ctx.admit_hash_map_entry(&mut edges, &edge, WORK)?;
-                *edges.entry(edge).or_insert(false) ^= true;
-                let (from, to) = (root(&mut parents, from), root(&mut parents, to));
-                parents[from.max(to)] = from.min(to);
-            }
-            let [first, second, third] = corners.map(|corner| {
-                let point = points[corner].get();
-                cadmpeg_ir::math::Vector3::new(point.x, point.y, point.z)
-            });
-            volumes[a] += first.dot(second.cross(third)) / 6.0;
-        }
-    }
-    let mut total = ctx.collection_vec(volumes.len(), WORK)?;
-    total.resize(volumes.len(), 0.0);
-    for (vertex, volume) in volumes.into_iter().enumerate() {
-        total[root(&mut parents, vertex)] += volume;
-    }
-    // An edge with an odd number of triangles is open.
-    for (edge, odd) in edges {
-        if odd {
-            total[root(&mut parents, edge[0])] = f64::NEG_INFINITY;
-        }
-    }
-    Ok(total
-        .into_iter()
-        .filter(|volume| *volume > MIN_VOLUME)
+    ctx.charge_work(u64_from_index(faces.len()), "count SLDPRT displayed bodies")?;
+    let Some((_, others)) = faces.split_first() else {
+        return Ok(0);
+    };
+    // The first face declares its class. Each other one refers to it.
+    Ok(1 + others
+        .iter()
+        .filter(|face| opens_body(payload, face.table.start()) == Some(true))
         .count())
 }
 
-fn cell(point: Point3) -> Option<[i64; 3]> {
-    let [x, y, z] = [point.x, point.y, point.z]
-        .map(|value| cadmpeg_core::convert::truncate_f64_to_i64((value / CELL_MM).round()));
-    Some([x?, y?, z?])
-}
-
-fn root(parents: &mut [usize], mut vertex: usize) -> usize {
-    while parents[vertex] != vertex {
-        parents[vertex] = parents[parents[vertex]];
-        vertex = parents[vertex];
+/// Whether the face with this descriptor table is the first of a body: a reference to the body
+/// class and the number of faces are in front of its own class reference.
+fn opens_body(payload: &[u8], table: usize) -> Option<bool> {
+    let header = table
+        .checked_sub(extended_face::LEN)
+        .filter(|header| descriptor_table_offset(payload, *header) == extended_face::LEN)
+        .or_else(|| table.checked_sub(compact_face::LEN))?;
+    let word = |back: usize| View::u16_le_at(payload, header.checked_sub(back)?);
+    let face = word(2)?;
+    let body = face.checked_sub(BODY_BEFORE_FACE)?;
+    if body & CLASS_REFERENCE == 0 {
+        return Some(false);
     }
-    vertex
+    let short = word(4)? != 0 && word(6)? == body;
+    // A count that does not fit in a word has the word `ffff` in front.
+    let long = || Some(word(8)? == u16::MAX && word(10)? == body);
+    Some(short || long().unwrap_or(false))
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

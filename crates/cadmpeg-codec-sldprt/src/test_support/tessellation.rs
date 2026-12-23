@@ -35,6 +35,43 @@ pub(crate) fn display_list_payload() -> Vec<u8> {
     b
 }
 
+/// Display lists of bodies with these numbers of faces, each one triangle.
+pub(crate) fn displayed_bodies_payload(bodies: &[u16], extended: bool) -> Vec<u8> {
+    const FACE: u16 = 0x8037;
+    let one = display_list_payload();
+    let class = b"uoTempFaceTessData_c";
+    let start = one
+        .windows(class.len())
+        .position(|bytes| bytes == class)
+        .unwrap()
+        + class.len();
+    let mut face = one[start..start + 8].to_vec();
+    if extended {
+        for word in [1_u32, 0, 0, 0x0020_1296, 0, 0, 0, 0] {
+            face.extend(word.to_le_bytes());
+        }
+    }
+    face.extend(&one[start + 8..]);
+    let mut out = b"uoTempBodyTessData_c".to_vec();
+    for (body, faces) in bodies.iter().enumerate() {
+        if body > 0 {
+            out.extend((FACE - 2).to_le_bytes());
+        }
+        out.extend(faces.to_le_bytes());
+        for index in 0..*faces {
+            if body == 0 && index == 0 {
+                out.extend(class);
+            } else {
+                out.extend(FACE.to_le_bytes());
+            }
+            out.extend(&face);
+            // The framed metadata of a face.
+            out.extend([0, 0, 1, 0, 0, 0, 0x6a, 0, 0, 0]);
+        }
+    }
+    out
+}
+
 pub(crate) fn extended_display_list_payload() -> Vec<u8> {
     let mut payload = display_list_payload();
     let marker = b"uoTempFaceTessData_c";

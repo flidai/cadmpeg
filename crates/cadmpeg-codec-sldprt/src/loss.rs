@@ -94,7 +94,7 @@ pub(crate) enum SldprtLossCode {
     AppearanceAssignmentUnresolved,
     /// `DisplayLists` tessellation does not resolve to its B-rep face owners.
     TessellationFaceOwnershipUnresolved,
-    /// The display mesh shows more closed bodies than the B-rep has shells.
+    /// The display lists show more bodies than the B-rep holds.
     TopologyDisplayedBodyMissing,
     /// A body record states a sheet body, which encloses no volume.
     TopologySheetBody,

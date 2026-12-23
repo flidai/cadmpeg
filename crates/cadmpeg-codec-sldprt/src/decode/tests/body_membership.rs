@@ -128,26 +128,6 @@ fn typed_body_kind_is_preserved() {
 }
 
 #[test]
-fn a_displayed_body_without_a_shell_is_reported() {
-    let ctx = cadmpeg_test_support::service_decode_context();
-    let mut ir = cadmpeg_ir::CadIr::empty();
-    let missing = SldprtLossCode::TopologyDisplayedBodyMissing.kind();
-    let losses = |ir: &cadmpeg_ir::CadIr| {
-        let mut report = super::empty_report(true);
-        crate::decode::append_tessellation_losses(&ctx, ir, &mut report).unwrap();
-        report.losses
-    };
-    assert!(losses(&ir).iter().all(|loss| loss.code != missing));
-    ir.model.tessellations = crate::displayed_bodies::tests::cube(0.0, 10.0, false);
-    let found = losses(&ir)
-        .into_iter()
-        .filter(|loss| loss.code == missing)
-        .collect::<Vec<_>>();
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].severity, cadmpeg_ir::report::Severity::Error);
-}
-
-#[test]
 fn typed_ownership_keeps_distinct_bodies_separate() {
     let mut body = owned_triangle(0, 500, 0.0);
     body.extend(owned_triangle(200, 501, 10.0));

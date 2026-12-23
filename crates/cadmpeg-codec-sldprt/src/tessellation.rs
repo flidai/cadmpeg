@@ -735,7 +735,7 @@ pub(crate) fn section_display_faces(
 /// Both forms begin with two u32 cells. The extended form then carries a
 /// fixed 32-byte extension. A compact table begins with item
 /// size 4 at the same position, so it cannot satisfy the extension grammar.
-fn descriptor_table_offset(payload: &[u8], at: usize) -> usize {
+pub(crate) fn descriptor_table_offset(payload: &[u8], at: usize) -> usize {
     let extended = View::u32_le_at(payload, at + extended_face::FORM) == Some(1)
         && View::u32_le_at(payload, at + extended_face::ZERO_AT_12) == Some(0)
         && View::u32_le_at(payload, at + extended_face::ZERO_AT_16) == Some(0)

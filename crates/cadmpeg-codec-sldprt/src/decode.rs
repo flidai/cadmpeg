@@ -205,19 +205,6 @@ fn append_tessellation_losses(
                 "{unresolved} DisplayLists tessellation table(s) do not resolve to B-rep face ownership. Geometry and native channels are retained without fabricating body or face references."
             )))?;
     }
-    let shells = ir
-        .model
-        .shells
-        .iter()
-        .filter(|shell| !shell.faces().is_empty())
-        .count();
-    let displayed = crate::displayed_bodies::closed_components(ctx, &ir.model.tessellations)?;
-    if displayed > shells {
-        push_report_loss(ctx, report, SldprtLossCode::TopologyDisplayedBodyMissing.note(format!(
-                "The display mesh shows {displayed} closed bodies and the B-rep has {shells} shell(s): at least {} displayed body/bodies are not in the model.",
-                displayed - shells
-            )))?;
-    }
     Ok(())
 }
 
@@ -2756,6 +2743,24 @@ fn ensure_display_appearance(
     Ok(id)
 }
 
+/// The loss of bodies that the display lists show and the B-rep does not hold. A body record can be
+/// absent, and one body can have more than one shell: the larger number counts.
+fn displayed_body_loss(
+    displayed: usize,
+    brep: &Brep,
+) -> Option<cadmpeg_ir::report::loss::LossNote> {
+    let shells = brep
+        .shells
+        .iter()
+        .filter(|shell| !shell.faces().is_empty())
+        .count();
+    let held = brep.bodies.len().max(shells);
+    let missing = displayed.checked_sub(held).filter(|missing| *missing > 0)?;
+    Some(SldprtLossCode::TopologyDisplayedBodyMissing.note(format!(
+        "The display lists show {displayed} bodies and the B-rep holds {held}: {missing} displayed body/bodies are not in the model."
+    )))
+}
+
 fn build_geometry_ir(
     ctx: &DecodeContext<'_>,
     scan: &mut ContainerScan<'_>,
@@ -2802,8 +2807,14 @@ fn build_geometry_ir(
     let appearance_definitions = crate::appearance::definitions(ctx, scan)?;
     let mut display_sections = Vec::new();
     let mut display_summary = crate::tessellation::Summary::default();
+    // Of more than one display list, the one with the fewest bodies is sure to be shown.
+    let mut displayed = None::<usize>;
     for section in scan.sections() {
         let faces = crate::tessellation::section_display_faces(ctx, section)?;
+        if !faces.is_empty() {
+            let bodies = crate::displayed_bodies::count(ctx, section.payload(), &faces)?;
+            displayed = Some(displayed.map_or(bodies, |least| least.min(bodies)));
+        }
         let summary = crate::tessellation::summary_for_faces(&faces);
         display_summary.vertices += summary.vertices;
         display_summary.triangles += summary.triangles;
@@ -2819,6 +2830,9 @@ fn build_geometry_ir(
     )?);
     let mut annotations = std::mem::take(&mut brep.annotations);
     let mut pmi_losses = Vec::new();
+    if let Some(loss) = displayed.and_then(|displayed| displayed_body_loss(displayed, &brep)) {
+        ctx.push_vec(&mut pmi_losses, loss, "append SLDPRT displayed body loss")?;
+    }
     let mut histories = crate::history::histories(ctx, scan, &mut annotations, &mut pmi_losses)?;
     let mut lanes = crate::resolved_features::assembly::lanes(ctx, scan, &mut annotations)?;
     let mut supplemental_config_lanes =
