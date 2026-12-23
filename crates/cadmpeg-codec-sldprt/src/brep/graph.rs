@@ -927,6 +927,7 @@ struct SweepSurfaceResolution {
     offset: usize,
     tag: &'static str,
     exactness: Option<Exactness>,
+    record_reversed: bool,
 }
 
 fn resolve_sweep_surface(
@@ -960,6 +961,7 @@ fn resolve_sweep_surface(
             offset: construction.offset,
             tag: "00_44",
             exactness: profile_derived.then_some(Exactness::Derived),
+            record_reversed: construction.record_reversed,
         })),
         SweepKind::Swept { direction } => {
             let unit_direction = *direction;
@@ -1034,6 +1036,7 @@ fn resolve_sweep_surface(
                 offset: construction.offset,
                 tag: "00_43",
                 exactness: Some(Exactness::Derived),
+                record_reversed: construction.record_reversed,
             }))
         }
     }
@@ -3201,7 +3204,9 @@ fn decode_graph(
         let mut surface_orientation_reversed = false;
         match carriers.surface(f.surface_attr) {
             Some(c) => {
-                surface_orientation_reversed = c.orientation_reversed;
+                // The Solid Edge path does not read the marker of the surface record.
+                surface_orientation_reversed =
+                    c.orientation_reversed ^ (c.record_reversed && !hosted);
                 annotations.note(
                     ctx,
                     id_surf(f.bridge_attr).as_str(),
@@ -3415,6 +3420,7 @@ fn decode_graph(
                     offset,
                     tag,
                     exactness,
+                    record_reversed,
                 }) = {
                     let mut sweep_refusal = crate::lane_refusal::LaneRefusals::new();
                     let resolved = resolve_sweep_surface(ctx, carriers, t, f, &mut sweep_refusal)?;
@@ -3442,6 +3448,7 @@ fn decode_graph(
                         annotations.exactness(ctx, id_surf(f.bridge_attr).as_str(), exactness)?;
                     }
                     admit_brep_entity(ctx)?;
+                    surface_orientation_reversed = record_reversed && !hosted;
                     ctx.reserve_vec(&mut out.surfaces, 1, "collect Parasolid swept surfaces")?;
                     out.surfaces.push(Surface {
                         id: id_surf(f.bridge_attr),

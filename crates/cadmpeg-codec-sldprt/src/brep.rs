@@ -250,6 +250,8 @@ pub(crate) struct SurfaceCarrier {
     pub(crate) end: usize,
     pub(crate) geometry: SurfaceGeometry,
     orientation_reversed: bool,
+    /// The marker of the record is `0x2d`: the surface normal is the opposite of the natural one.
+    record_reversed: bool,
 }
 
 fn analytic_marker_candidates(body: &[u8], hdr: usize) -> Option<Vec<usize>> {
@@ -430,6 +432,7 @@ fn decode_carrier_values(
             end,
             geometry,
             orientation_reversed: tt == tag::TORUS && v[6].is_sign_negative(),
+            record_reversed: marker == 0x2d,
         })
     };
     let g = match tt {

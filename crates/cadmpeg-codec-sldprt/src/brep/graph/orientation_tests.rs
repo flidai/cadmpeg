@@ -11,17 +11,19 @@ use crate::test_support::parasolid::{
 use crate::SldprtCodec;
 
 /// Two planar triangles that share the edge from the origin along x, each with the ring links
-/// and the vertex uses that a stream stores. The second plane points against its face.
-#[test]
-fn loops_run_anticlockwise_about_the_normal_that_the_face_record_states() {
+/// and the vertex uses that a stream stores. The second plane points against its face, which the
+/// markers of its face record and its surface record state.
+fn check_two_triangles(face_marker: u8, surface_marker: u8) {
     let mut body = Vec::new();
     let x = [1.0, 0.0, 0.0];
     body.extend(plane_carrier(100, [0.0; 3], [0.0, 0.0, 1.0], x));
-    body.extend(plane_carrier(104, [0.0; 3], [0.0, -1.0, 0.0], x));
+    let mut plane = plane_carrier(104, [0.0; 3], [0.0, -1.0, 0.0], x);
+    plane[18] = surface_marker;
+    body.extend(plane);
     body.extend(bridge(10, 20, 100));
     let mut second = bridge(11, 21, 104);
     let marker = second.len() - 11;
-    second[marker] = 0x2d;
+    second[marker] = face_marker;
     body.extend(second);
     body.extend(loop_head(20, 30, 10));
     body.extend(loop_head(21, 33, 11));
@@ -85,4 +87,14 @@ fn loops_run_anticlockwise_about_the_normal_that_the_face_record_states() {
         let along = area.x * normal[0] + area.y * normal[1] + area.z * normal[2];
         assert!(along > 0.0, "{corners:?} about {normal:?}");
     }
+}
+
+#[test]
+fn loops_run_anticlockwise_about_the_normal_that_the_face_record_states() {
+    check_two_triangles(0x2d, 0x2b);
+}
+
+#[test]
+fn a_reversed_surface_record_reverses_its_face() {
+    check_two_triangles(0x2b, 0x2d);
 }

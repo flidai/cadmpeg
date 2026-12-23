@@ -36,6 +36,8 @@ pub(super) struct SweepCarrier {
     pub(super) offset: usize,
     /// Attribute of the profile curve carrier.
     pub(super) profile_attr: u16,
+    /// The marker of the record is `0x2d`: the surface normal is the opposite of the natural one.
+    pub(super) record_reversed: bool,
     /// Construction-specific fields.
     pub(super) kind: SweepKind,
 }
@@ -91,9 +93,11 @@ fn parse_sweep(bytes: &[u8], off: usize) -> Option<SweepCarrier> {
     if attr == 0 {
         return None;
     }
-    if !matches!(bytes.get(p + 16), Some(0x2b | 0x2d)) {
-        return None;
-    }
+    let record_reversed = match bytes.get(p + 16)? {
+        0x2b => false,
+        0x2d => true,
+        _ => return None,
+    };
     let profile_attr = View::u16_be_at(bytes, p + 17)?;
     if profile_attr == 0 {
         return None;
@@ -113,6 +117,7 @@ fn parse_sweep(bytes: &[u8], off: usize) -> Option<SweepCarrier> {
         attr,
         offset: off,
         profile_attr,
+        record_reversed,
         kind,
     })
 }

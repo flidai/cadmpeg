@@ -1701,6 +1701,7 @@ pub(crate) fn scan_surface_carriers(
             end: off + 2,
             geometry: SurfaceGeometry::Solved(SolvedSurfaceGeometry::Nurbs(nurbs)),
             orientation_reversed: false,
+            record_reversed: bytes.get(p + 16) == Some(&0x2d),
         });
     }
     Ok(out)
