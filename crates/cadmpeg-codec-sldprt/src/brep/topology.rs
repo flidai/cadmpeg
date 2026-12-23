@@ -464,6 +464,8 @@ fn vertex_use_with(buf: &[u8], off: usize, tolerant: bool) -> Option<VertexUse> 
 
 /// Below this magnitude a non-zero coordinate in metres is a misread, not noise.
 const IMPLAUSIBLE_COORDINATE_M: f64 = 1e-30;
+/// Below this magnitude not even the product of three noise terms is a coordinate.
+const IMPOSSIBLE_COORDINATE_M: f64 = 1e-60;
 
 /// World point `00 1d`: 38-byte body, no magic, `refs[4]` at body+6, xyz as
 /// three big-endian f64 (metres) at body+14.
@@ -689,14 +691,23 @@ impl Tables {
         &self.points
     }
 
-    fn insert_point(&mut self, ctx: &DecodeContext<'_>, record: Point) -> Result<(), CodecError> {
-        ctx.insert_hash_map(
-            &mut self.points,
-            record.attr,
-            record,
-            "index Parasolid topology points",
-        )
-        .map(|_previous| ())
+    /// Index a point. A later record replaces an earlier one, except that a
+    /// record whose doubles are misread toward zero replaces nothing.
+    fn insert_point(
+        &mut self,
+        ctx: &DecodeContext<'_>,
+        record: Point,
+        operation: &'static str,
+    ) -> Result<(), CodecError> {
+        let misread = record
+            .xyz_m
+            .iter()
+            .any(|value| *value != 0.0 && value.abs() < IMPOSSIBLE_COORDINATE_M);
+        if misread && self.points.contains_key(&record.attr) {
+            return Ok(());
+        }
+        ctx.insert_hash_map(&mut self.points, record.attr, record, operation)
+            .map(|_previous| ())
     }
 
     /// Merge deltas without replacing partition topology membership.
@@ -753,13 +764,8 @@ impl Tables {
             deltas.vertex_uses,
             "merge Parasolid topology vertex uses",
         )?;
-        for (attr, record) in deltas.points.drain() {
-            ctx.insert_hash_map(
-                &mut self.points,
-                attr,
-                record,
-                "merge Parasolid topology points",
-            )?;
+        for (_, record) in deltas.points.drain() {
+            self.insert_point(ctx, record, "merge Parasolid topology points")?;
         }
         Ok(())
     }
@@ -1255,7 +1261,7 @@ fn scan_with_point_framing(
                     parse_point(ctx, body, i, false, strict_points)?
                 };
                 if let Some(record) = record {
-                    t.insert_point(ctx, record)?;
+                    t.insert_point(ctx, record, "index Parasolid topology points")?;
                 }
             }
             _ => {}
@@ -1426,6 +1432,30 @@ mod tests {
                 .map(|point| point.refs.len()),
             Some(4)
         );
+    }
+
+    #[test]
+    fn a_point_misread_toward_zero_does_not_replace_a_point() {
+        let point = |x: f64| Point {
+            attr: 60,
+            refs: Vec::new(),
+            xyz_m: [x, 0.5, 0.0],
+            xyz_offset: 0,
+            offset: 0,
+        };
+        let ctx = cadmpeg_test_support::service_decode_context();
+        let mut tables = Tables::default();
+        for (x, kept) in [
+            (1.8e-298, 1.8e-298),
+            (0.25, 0.25),
+            (1.8e-298, 0.25),
+            (4.0e-33, 4.0e-33),
+        ] {
+            tables
+                .insert_point(&ctx, point(x), "test points")
+                .expect("point admission");
+            assert_eq!(tables.points()[&60].xyz_m[0], kept);
+        }
     }
 
     #[test]

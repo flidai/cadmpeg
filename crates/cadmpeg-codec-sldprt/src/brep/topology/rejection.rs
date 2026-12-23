@@ -654,7 +654,9 @@ impl Pass<'_, '_> {
             Relaxed::Loop(record) => tables.insert_loop(ctx, record)?,
             Relaxed::Edge(record) => tables.insert_edge_use(ctx, record)?,
             Relaxed::Coedge(record) => tables.insert_coedge(ctx, record)?,
-            Relaxed::Point(record) => tables.insert_point(ctx, record)?,
+            Relaxed::Point(record) => {
+                tables.insert_point(ctx, record, "index Parasolid topology points")?
+            }
             Relaxed::Vertex(record) => {
                 // The point goes first: a vertex without a point is no vertex.
                 let point = record.refs[4];
