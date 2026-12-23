@@ -662,7 +662,6 @@ impl<'a> RollingBall<'a> {
             blend.spine,
             radius,
             near,
-            reach,
             bounds,
         )
     }
