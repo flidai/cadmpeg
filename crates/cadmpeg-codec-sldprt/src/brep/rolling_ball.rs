@@ -547,10 +547,12 @@ fn spine_points(
     let mut points = Vec::new();
     let (centre, frame, radii) = match spine {
         SolvedCurveGeometry::Nurbs(spine) => {
-            if spine.pole_count() * SPINE_STEPS.len() > MAX_STATIONS {
+            let steps = if spine.degree() == 1 { 1 } else { SPINE_STEPS.len() };
+            let most = spine.pole_count().saturating_mul(steps);
+            if most > MAX_STATIONS {
                 return Ok(None);
             }
-            points = ctx.collection_vec(spine.pole_count() * SPINE_STEPS.len(), WORK)?;
+            points = ctx.collection_vec(most, WORK)?;
             let mut push = |point: Point3| {
                 let last: Option<&Point3> = points.last();
                 if last.is_none_or(|last| last.distance(point) > AGREEMENT_MM) {

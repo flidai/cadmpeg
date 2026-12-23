@@ -10,7 +10,7 @@ use crate::brep::index::{scan_carriers, CarrierIndex};
 use crate::brep::CurveMarkers;
 use crate::test_support::parasolid::{
     blend_surface_carrier, circle_carrier, cylinder_carrier, ellipse_carrier, line_carrier,
-    offset_surface_carrier, plane_carrier,
+    offset_surface_carrier, plane_carrier, polyline_carrier,
 };
 
 const X: [f64; 3] = [1.0, 0.0, 0.0];
@@ -240,4 +240,16 @@ fn a_blend_past_the_work_of_the_decode_is_left_opaque() {
     carriers.blend_work.set(u64::MAX);
     assert!(fit().is_none());
     assert!(ctx.resource_refusal().is_none());
+}
+
+#[test]
+fn a_spine_can_have_hundreds_of_points() {
+    let mut bytes = corner();
+    let places: Vec<f64> = (0..400).map(|step| f64::from(step) * 1.0e-4).collect();
+    let poles: Vec<f64> = places.iter().flat_map(|x| [*x, 0.001, 0.001]).collect();
+    bytes.extend(polyline_carrier(21, 60, &poles, &places));
+    bytes.extend(blend_surface_carrier(30, [10, 11], 21, 0.001));
+    let boundary = [Point3::new(0.0, 1.0, 0.0), Point3::new(39.9, 0.0, 1.0)];
+    let fit = fitted(&bytes, 30, &boundary).expect("blend surface");
+    check(&fit, 1.0, |point| Point3::new(point.x, 1.0, 1.0));
 }
