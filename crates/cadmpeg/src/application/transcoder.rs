@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Typed prepare/write conversion workflow.
 
+use std::collections::HashSet;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result as AnyResult};
 use cadmpeg_ir::codec::write::{target::TargetRequest, EncodeInput, Encoder, ExportPlan};
 use cadmpeg_ir::codec::DecodeOptions;
-use cadmpeg_ir::report::{check::ValidationReport, decode::DecodeReport, export::ExportReport};
+use cadmpeg_ir::report::{
+    check::{Check, ValidationReport},
+    decode::DecodeReport,
+    export::ExportReport,
+    Severity,
+};
+use cadmpeg_ir::CadIr;
 use clap::ValueEnum;
 
 use cadmpeg_registry::{ForcedInput, Format, InputCatalog};
@@ -315,6 +322,72 @@ pub(crate) struct PreparedConversion {
     loss_policy: LossPolicy,
 }
 
+/// Whether a check error refuses an export to `format`.
+///
+/// STEP carries no design history: the writer states each sketch and feature
+/// arena as reported, never written, and no topology or geometry record
+/// references one. An error in a relation of such a record cannot change the
+/// exported solid. Identity and order errors span arenas and always refuse, and
+/// so does every error in another record.
+fn blocks_export(validation: &ValidationReport, ir: &CadIr, format: Format) -> bool {
+    if validation.is_ok() {
+        return false;
+    }
+    if format.name().as_str() != "step" {
+        return true;
+    }
+    let model = &ir.model;
+    let history: HashSet<&str> = model
+        .sketches
+        .iter()
+        .map(|sketch| sketch.id.as_str())
+        .chain(
+            model
+                .sketch_entities
+                .iter()
+                .map(|entity| entity.id().as_str()),
+        )
+        .chain(
+            model
+                .sketch_constraints
+                .iter()
+                .map(|constraint| constraint.id.as_str()),
+        )
+        .chain(
+            model
+                .spatial_sketches
+                .iter()
+                .map(|sketch| sketch.id.as_str()),
+        )
+        .chain(
+            model
+                .spatial_sketch_entities
+                .iter()
+                .map(|entity| entity.id().as_str()),
+        )
+        .chain(
+            model
+                .spatial_sketch_constraints
+                .iter()
+                .map(|constraint| constraint.id.as_str()),
+        )
+        .chain(model.features.iter().map(|feature| feature.id.as_str()))
+        .collect();
+    validation
+        .findings
+        .iter()
+        .filter(|finding| matches!(finding.severity, Severity::Error | Severity::Blocking))
+        .any(|finding| {
+            !matches!(
+                finding.check,
+                Check::GeometricConsistency | Check::ReferentialIntegrity
+            ) || !finding
+                .entity
+                .as_deref()
+                .is_some_and(|entity| history.contains(entity))
+        })
+}
+
 /// Loads and validates a conversion without planning or writing it.
 ///
 /// Typed refusals and operational failures remain distinct. Pure with
@@ -342,7 +415,7 @@ pub(crate) fn prepare(
     }
 
     let validation = validate_loaded(inputs, &loaded, &source.options.policy)?;
-    if !validation.is_ok() && !policy.allow_errors {
+    if blocks_export(&validation, &loaded.ir, format) && !policy.allow_errors {
         return Err(ConversionRefusal::CheckFailed {
             operation: super::refusal::CheckOperation::Export,
             decode_report,

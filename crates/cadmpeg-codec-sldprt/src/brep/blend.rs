@@ -31,6 +31,8 @@ pub(super) struct BlendCarrier {
     pub(super) signed_radius: f64,
     /// Whether each support uses the opposite natural-normal side.
     pub(super) reversed: [bool; 2],
+    /// The orientation marker of the record.
+    pub(super) marker: u8,
 }
 
 /// Reference used by one rolling-ball support side.
@@ -72,6 +74,7 @@ struct RawCarrier {
     selector: SupportSelector,
     references: [u16; 3],
     values: [f64; 4],
+    marker: u8,
 }
 
 fn parse_raw(bytes: &[u8], offset: usize, wide: bool) -> Option<RawCarrier> {
@@ -145,6 +148,7 @@ fn parse_tail(bytes: &[u8], attr: u16, marker: usize, wide: bool) -> Option<RawC
         selector,
         references,
         values,
+        marker: *bytes.get(marker)?,
     })
 }
 
@@ -171,6 +175,7 @@ fn parse_blend(bytes: &[u8], offset: usize, wide: bool) -> Option<BlendCarrier> 
         offset,
         supports,
         spine: raw.references[2],
+        marker: raw.marker,
         signed_radius: first_radius * LEN_TO_MM,
         reversed: [
             first_side.is_sign_negative(),

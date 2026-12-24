@@ -7,6 +7,7 @@ use std::io::Cursor;
 use cadmpeg_ir::codec::{Codec, DecodeOptions};
 use cadmpeg_ir::report::loss::LossTaxonomy;
 
+use crate::loss::SldprtLossCode;
 use crate::test_support::container::sldprt_with_body;
 use crate::test_support::parasolid::bridge_owned;
 use crate::test_support::parasolid::entity51;
@@ -119,6 +120,11 @@ fn typed_body_kind_is_preserved() {
         result.ir().model.bodies[0].kind,
         cadmpeg_ir::topology::BodyKind::Sheet
     );
+    assert!(result
+        .report()
+        .losses
+        .iter()
+        .any(|loss| loss.code == SldprtLossCode::TopologySheetBody.kind()));
 }
 
 #[test]

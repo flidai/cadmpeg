@@ -75,7 +75,12 @@ pub(crate) fn offset_surface_carrier(attr: u16, support: u16, distance: f64) -> 
 }
 
 /// A compact type-56 constant-radius rolling-ball blend.
-fn blend_surface_carrier(attr: u16, supports: [u16; 2], spine: u16, signed_radius: f64) -> Vec<u8> {
+pub(crate) fn blend_surface_carrier(
+    attr: u16,
+    supports: [u16; 2],
+    spine: u16,
+    signed_radius: f64,
+) -> Vec<u8> {
     let mut bytes = vec![0x00, 0x38];
     be16(&mut bytes, attr);
     be32(&mut bytes, 0);
@@ -219,7 +224,7 @@ pub(crate) fn torus_carrier(
     b
 }
 
-fn sphere_carrier(attr: u16, center: [f64; 3], radius: f64) -> Vec<u8> {
+pub(crate) fn sphere_carrier(attr: u16, center: [f64; 3], radius: f64) -> Vec<u8> {
     let mut b = vec![0x00, 0x35];
     be16(&mut b, attr);
     be32(&mut b, 0);
@@ -308,6 +313,11 @@ pub(crate) fn closed_cylinder_body() -> Vec<u8> {
 }
 
 pub(crate) fn sphere_patch_body() -> Vec<u8> {
+    sphere_octant_body(1.0)
+}
+
+/// The eighth of a sphere between the axes +x, +y and `z` times +z.
+pub(crate) fn sphere_octant_body(z: f64) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend(sphere_carrier(100, [0.0, 0.0, 0.0], 1.0));
     b.extend(circle_carrier(70, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0));
@@ -326,7 +336,7 @@ pub(crate) fn sphere_patch_body() -> Vec<u8> {
     b.extend(vertex_use(52, 62));
     b.extend(world_point(60, [1.0, 0.0, 0.0]));
     b.extend(world_point(61, [0.0, 1.0, 0.0]));
-    b.extend(world_point(62, [0.0, 0.0, 1.0]));
+    b.extend(world_point(62, [0.0, 0.0, z]));
     b
 }
 
@@ -474,9 +484,28 @@ fn rational_nurbs_curve_carrier(wrapper_attr: u16, descriptor_attr: u16) -> Vec<
 }
 
 pub(crate) fn linear_nurbs_curve_carrier(wrapper_attr: u16, descriptor_attr: u16) -> Vec<u8> {
+    polyline_carrier(
+        wrapper_attr,
+        descriptor_attr,
+        &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        &[0.0, 1.0],
+    )
+}
+
+/// A B-spline curve of degree one through `poles`, one at each of `knots`.
+pub(crate) fn polyline_carrier(
+    wrapper_attr: u16,
+    descriptor_attr: u16,
+    poles: &[f64],
+    knots: &[f64],
+) -> Vec<u8> {
     let control_attr = descriptor_attr + 1;
     let mult_attr = descriptor_attr + 2;
     let knot_attr = descriptor_attr + 3;
+    let count = u32::try_from(knots.len()).expect("knot count");
+    let mut multiplicities = vec![1; knots.len()];
+    multiplicities[0] = 2;
+    multiplicities[knots.len() - 1] = 2;
     let mut b = vec![0x00, 0x86];
     be16(&mut b, wrapper_attr);
     be16(&mut b, descriptor_attr);
@@ -484,21 +513,17 @@ pub(crate) fn linear_nurbs_curve_carrier(wrapper_attr: u16, descriptor_attr: u16
     b.extend_from_slice(&[0x00, 0x88]);
     be16(&mut b, descriptor_attr);
     be16(&mut b, 1);
-    be32(&mut b, 2);
+    be32(&mut b, count);
     be16(&mut b, 3);
-    be32(&mut b, 2);
+    be32(&mut b, count);
     b.push(0);
     be32(&mut b, 0);
     be16(&mut b, control_attr);
     be16(&mut b, mult_attr);
     be16(&mut b, knot_attr);
-    b.extend(f64_array(
-        0x2d,
-        control_attr,
-        &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-    ));
-    b.extend(u16_array(mult_attr, &[2, 2]));
-    b.extend(f64_array(0x80, knot_attr, &[0.0, 1.0]));
+    b.extend(f64_array(0x2d, control_attr, poles));
+    b.extend(u16_array(mult_attr, &multiplicities));
+    b.extend(f64_array(0x80, knot_attr, knots));
     b
 }
 

@@ -105,6 +105,7 @@ mod classification;
 mod container;
 mod decode;
 mod dialect;
+mod displayed_bodies;
 mod feature_schema;
 #[doc(hidden)]
 pub mod fuzz;

@@ -27,6 +27,10 @@ use cadmpeg_ir::units::SumSquaresUnitVector3;
 
 use super::LEN_TO_MM;
 
+/// The ruling of a swept surface is longer than its face by the larger of these at each end.
+const EXTENT_PAD_MM: f64 = 1.0e-6;
+const EXTENT_PAD_RELATIVE: f64 = 1.0e-3;
+
 /// A parsed swept- or spun-surface carrier.
 #[derive(Debug, Clone)]
 pub(super) struct SweepCarrier {
@@ -36,6 +40,8 @@ pub(super) struct SweepCarrier {
     pub(super) offset: usize,
     /// Attribute of the profile curve carrier.
     pub(super) profile_attr: u16,
+    /// The marker of the record is `0x2d`: the surface normal is the opposite of the natural one.
+    pub(super) record_reversed: bool,
     /// Construction-specific fields.
     pub(super) kind: SweepKind,
 }
@@ -91,9 +97,11 @@ fn parse_sweep(bytes: &[u8], off: usize) -> Option<SweepCarrier> {
     if attr == 0 {
         return None;
     }
-    if !matches!(bytes.get(p + 16), Some(0x2b | 0x2d)) {
-        return None;
-    }
+    let record_reversed = match bytes.get(p + 16)? {
+        0x2b => false,
+        0x2d => true,
+        _ => return None,
+    };
     let profile_attr = View::u16_be_at(bytes, p + 17)?;
     if profile_attr == 0 {
         return None;
@@ -113,6 +121,7 @@ fn parse_sweep(bytes: &[u8], off: usize) -> Option<SweepCarrier> {
         attr,
         offset: off,
         profile_attr,
+        record_reversed,
         kind,
     })
 }
@@ -141,7 +150,7 @@ pub(super) fn scan_sweep_carriers(
 /// The nine poles are four rational quadratic quarter arcs. Odd poles are the
 /// intersections of adjacent endpoint tangents and therefore carry weight
 /// `sqrt(2) / 2`.
-pub(super) fn profile_nurbs<'a>(
+fn profile_nurbs<'a>(
     ctx: &DecodeContext<'_>,
     geometry: &'a CurveGeometry,
     record: &dyn std::fmt::Display,
@@ -246,9 +255,65 @@ fn profile_knots(ctx: &DecodeContext<'_>, profile: &NurbsCurve) -> Result<Vec<f6
     Ok(knots)
 }
 
+/// The solved surface of `construction`: a spun surface whole, and a swept one over the travel of
+/// `points` along its direction, in millimetres.
+pub(super) fn solved(
+    ctx: &DecodeContext<'_>,
+    construction: &SweepCarrier,
+    profile: &CurveGeometry,
+    points: &[Point3],
+    record: &dyn std::fmt::Display,
+    refusal: &mut crate::lane_refusal::LaneRefusals,
+) -> Result<Option<NurbsSurface>, CodecError> {
+    let Some(curve) = profile_nurbs(ctx, profile, record, refusal)? else {
+        return Ok(None);
+    };
+    let direction = match &construction.kind {
+        SweepKind::Spun { base, axis } => {
+            return spun_nurbs(ctx, &curve, *base, *axis, record, refusal)
+        }
+        SweepKind::Swept { direction } => *direction,
+    };
+    let travel = |point: Point3| {
+        let along = direction.as_raw();
+        point.x * along.x + point.y * along.y + point.z * along.z
+    };
+    let widen = |range: [f64; 2], point: Point3| {
+        let at = travel(point);
+        [range[0].min(at), range[1].max(at)]
+    };
+    let empty = [f64::INFINITY, f64::NEG_INFINITY];
+    let reach = points
+        .iter()
+        .fold(empty, |range, point| widen(range, *point));
+    if reach[0] > reach[1] {
+        return Ok(None);
+    }
+    // The profile has its own travel along the direction.
+    let poles = match curve.pole_rows() {
+        NurbsPoles3::Polynomial { points } => points
+            .iter()
+            .fold(empty, |range, point| widen(range, point.get())),
+        NurbsPoles3::Rational { points } => points
+            .iter()
+            .fold(empty, |range, pole| widen(range, pole.point.get())),
+    };
+    let (start, end) = (reach[0] - poles[1], reach[1] - poles[0]);
+    let pad = EXTENT_PAD_MM.max((end - start) * EXTENT_PAD_RELATIVE);
+    swept_nurbs(
+        ctx,
+        &curve,
+        direction,
+        start - pad,
+        end + pad,
+        record,
+        refusal,
+    )
+}
+
 /// Build the ruled NURBS patch of a swept surface over `v` in
 /// `[v_start, v_end]` millimetres of travel along the unit direction.
-pub(super) fn swept_nurbs(
+fn swept_nurbs(
     ctx: &DecodeContext<'_>,
     profile: &NurbsCurve,
     direction: SumSquaresUnitVector3,
@@ -329,7 +394,7 @@ pub(super) fn swept_nurbs(
 /// Build the exact rational NURBS of a full surface of revolution: the
 /// profile revolved `2π` about the axis through `base`, with the angular
 /// parameter (`v`, radians) following `A × (C - Z)`.
-pub(super) fn spun_nurbs(
+fn spun_nurbs(
     ctx: &DecodeContext<'_>,
     profile: &NurbsCurve,
     base: Point3,

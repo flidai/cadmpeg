@@ -735,7 +735,7 @@ pub(crate) fn section_display_faces(
 /// Both forms begin with two u32 cells. The extended form then carries a
 /// fixed 32-byte extension. A compact table begins with item
 /// size 4 at the same position, so it cannot satisfy the extension grammar.
-fn descriptor_table_offset(payload: &[u8], at: usize) -> usize {
+pub(crate) fn descriptor_table_offset(payload: &[u8], at: usize) -> usize {
     let extended = View::u32_le_at(payload, at + extended_face::FORM) == Some(1)
         && View::u32_le_at(payload, at + extended_face::ZERO_AT_12) == Some(0)
         && View::u32_le_at(payload, at + extended_face::ZERO_AT_16) == Some(0)
@@ -922,6 +922,53 @@ struct SurfaceCandidate<'a> {
     tolerance: f64,
     inverse: cadmpeg_ir::transform::Transform,
     trim: Option<AnalyticTrim>,
+    /// The box of the poles of a B-spline surface, which holds the surface.
+    pole_box: Option<[[f64; 3]; 2]>,
+}
+
+impl SurfaceCandidate<'_> {
+    /// Whether `point` is farther than `tolerance` from a box that holds the surface.
+    fn is_away_from(&self, point: Point3, tolerance: f64) -> bool {
+        self.pole_box.is_some_and(|[low, high]| {
+            [point.x, point.y, point.z]
+                .into_iter()
+                .zip(low.into_iter().zip(high))
+                .any(|(at, (low, high))| at < low - tolerance || at > high + tolerance)
+        })
+    }
+}
+
+/// The box of the poles of a B-spline surface with positive weights. The surface is in it.
+fn pole_box(
+    ctx: &DecodeContext<'_>,
+    surface: &SurfaceGeometry,
+) -> Result<Option<[[f64; 3]; 2]>, cadmpeg_core::CodecError> {
+    let Some(SolvedSurfaceGeometry::Nurbs(surface)) = surface.solved() else {
+        return Ok(None);
+    };
+    let mut bounds = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
+    for u in 0..surface.u_count() {
+        ctx.charge_work(
+            cadmpeg_core::decode::u64_from_index(surface.v_count()),
+            "bound SLDPRT tessellation surface",
+        )?;
+        for v in 0..surface.v_count() {
+            let Some(pole) = surface.pole(u, v) else {
+                return Ok(None);
+            };
+            if surface
+                .weight(u, v)
+                .is_some_and(|weight| weight.get() <= 0.0)
+            {
+                return Ok(None);
+            }
+            for (axis, at) in [pole.x, pole.y, pole.z].into_iter().enumerate() {
+                bounds[0][axis] = bounds[0][axis].min(at);
+                bounds[1][axis] = bounds[1][axis].max(at);
+            }
+        }
+    }
+    Ok(Some(bounds))
 }
 
 /// Bind a face-tessellation table when its vertices select one surface face.
@@ -1042,9 +1089,11 @@ pub(crate) fn assign_unique_surface_owners(
                     .map_or(0.0, cadmpeg_ir::scalar::PositiveReal::get),
                 inverse,
                 trim: None,
+                pole_box: None,
             })
         })();
         if let Some(mut candidate) = candidate {
+            candidate.pole_box = pole_box(ctx, candidate.surface)?;
             candidate.trim = analytic_trim(ctx, face, candidate.surface, &topology)?;
             ctx.reserve_vec(
                 &mut candidates,
@@ -1082,6 +1131,10 @@ pub(crate) fn assign_unique_surface_owners(
                     fits = false;
                     break;
                 };
+                if candidate.is_away_from(local.get(), tolerance) {
+                    fits = false;
+                    break;
+                }
                 let Some(measure) = surface_measure(ctx, surface, local.get(), Some(tolerance))?
                 else {
                     fits = false;

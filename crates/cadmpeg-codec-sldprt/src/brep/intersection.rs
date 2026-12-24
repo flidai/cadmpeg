@@ -40,13 +40,14 @@ struct Chart {
 }
 
 /// One validated intersection curve and its solved chart.
+#[derive(Debug)]
 pub(super) struct IntersectionCarrier {
     pub(super) carrier: CurveCarrier,
     pub(super) support_data: IntersectionSupportData,
 }
 
 /// Ordered supports and optional UV lanes for the model-space chart curve.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(super) struct IntersectionSupportData {
     pub(super) supports: [u16; 2],
     pub(super) fit_tolerance_mm: f64,
@@ -744,7 +745,7 @@ pub(super) fn scan_intersection_carriers(
         ctx.admit_hash_map_entry(&mut out, &attr, "collect Parasolid intersection carriers")?;
         out.entry(attr).or_insert(IntersectionCarrier {
             carrier: CurveCarrier {
-                marker: None,
+                marker: bytes.get(marker).copied(),
                 attr,
                 offset,
                 end,
@@ -978,6 +979,31 @@ mod tests {
         bytes.extend(term(6, POINTS[2]));
         bytes.extend(uv(7, POINTS.len()));
         bytes
+    }
+
+    #[test]
+    fn against_edge_marker_turns_the_chart_and_its_support_uv() {
+        let ctx = cadmpeg_test_support::service_decode_context();
+        let decoded = |markers| {
+            let carriers =
+                crate::brep::index::scan_carriers(&ctx, &stream(), markers).expect("carrier scan");
+            let Some(crate::brep::index::IndexedCurve::Derived(found)) = carriers.curve(9) else {
+                panic!("intersection curve");
+            };
+            let Some(SolvedCurveGeometry::Nurbs(curve)) = found.carrier.geometry.solved() else {
+                panic!("chart curve");
+            };
+            let poles: Vec<_> = curve.control_points().iter().map(|p| p.get()).collect();
+            (poles, found.support_data.support_uv.clone().expect("UV"))
+        };
+        let (stored, stored_uv) = decoded(crate::brep::CurveMarkers::Hosted);
+        let (mut turned, mut turned_uv) = decoded(crate::brep::CurveMarkers::SolidWorks);
+        assert_ne!(turned, stored);
+        turned.reverse();
+        for row in &mut turned_uv {
+            row.reverse();
+        }
+        assert_eq!((turned, turned_uv), (stored, stored_uv));
     }
 
     macro_rules! intersection_collection_boundary {

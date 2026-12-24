@@ -26,6 +26,7 @@ use crate::test_support::parasolid::plane_carrier;
 use crate::test_support::parasolid::rational_linear_nurbs_curve_carrier;
 use crate::test_support::parasolid::rational_nurbs_surface_carrier;
 use crate::test_support::parasolid::sphere_existing_seam_body;
+use crate::test_support::parasolid::sphere_octant_body;
 use crate::test_support::parasolid::sphere_patch_body;
 use crate::test_support::parasolid::torus_carrier;
 use crate::test_support::parasolid::triangle_body;
@@ -413,6 +414,43 @@ fn sphere_patch_gets_degenerate_meridian_seam() {
 }
 
 #[test]
+fn a_sphere_seam_stands_between_the_edges_that_meet_in_the_pole() {
+    let decode = |z: f64| {
+        SldprtCodec
+            .decode(
+                &mut Cursor::new(sldprt_with_body(&sphere_octant_body(z))),
+                &DecodeOptions::default(),
+            )
+            .unwrap()
+    };
+    let result = decode(1.0);
+    let model = &result.ir().model;
+    let edge = |id: &cadmpeg_ir::ids::CoedgeId| {
+        let coedge = model.coedges.iter().find(|coedge| coedge.id == *id);
+        model
+            .edges
+            .iter()
+            .find(|edge| edge.id == coedge.unwrap().edge)
+            .unwrap()
+    };
+    let ring = model.loops[0].coedges();
+    let seam = ring
+        .iter()
+        .position(|id| id.as_str().contains("sphere-seam"))
+        .unwrap();
+    let pole = &edge(&ring[seam]).start;
+    for neighbour in [seam + 1, seam + ring.len() - 1] {
+        let edge = edge(&ring[neighbour % ring.len()]);
+        assert!([&edge.start, &edge.end].contains(&pole));
+    }
+
+    // The pole of the sphere is not on the boundary of the opposite octant.
+    let result = decode(-1.0);
+    assert_eq!(result.ir().model.loops[0].coedges().len(), 3);
+    assert_eq!(result.ir().model.vertices.len(), 3);
+}
+
+#[test]
 fn existing_sphere_seam_endpoint_is_normalized_to_axis_pole() {
     let result = EditableDecodeResult::from(
         SldprtCodec
@@ -539,7 +577,8 @@ fn linear_nurbs_surface_boundary_gets_affine_line_pcurve() {
             .find(|edge| edge.curve().is_some_and(|id| id.as_str().ends_with("#192")))
             .and_then(cadmpeg_ir::topology::Edge::param_range)
             .map(cadmpeg_ir::units::FiniteVector::get),
-        Some([0.0, 1000.0])
+        // The wrapper's marker states that it runs against its edge.
+        Some([-1000.0, 0.0])
     );
     assert!(
         cadmpeg_ir::validate_neutral(result.ir(), result.report().losses.clone())

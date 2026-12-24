@@ -46,8 +46,12 @@ pub(crate) mod evaluation;
 mod index;
 mod intersection;
 mod offset;
+mod offset_side;
+mod rolling_ball;
 pub(crate) mod spline;
 mod subset;
+mod surface_curve;
+mod surface_jet;
 mod sweep;
 pub(crate) mod topology;
 mod typed;
@@ -109,8 +113,7 @@ mod tag {
     pub(super) const TORUS: u8 = 0x36;
 }
 
-/// How a body host reads the orientation marker of a compact analytic curve
-/// record.
+/// How a body host reads the orientation marker of a curve record.
 ///
 /// A `SolidWorks` stream states `0x2b` for a curve whose stored parameter
 /// direction runs against its owning edge, from the start vertex to the end
@@ -213,7 +216,8 @@ pub(crate) struct CurveCarrier {
     pub(crate) end: usize,
     pub(crate) geometry: CurveGeometry,
     parameter_range: Option<cadmpeg_ir::units::FiniteVector<2>>,
-    /// The stored orientation marker of a compact analytic curve record.
+    /// The stored orientation marker of the curve record. A bounded curve has its own marker, and
+    /// the marker of its source curve does not count.
     pub(crate) marker: Option<u8>,
 }
 
@@ -224,21 +228,46 @@ impl CurveCarrier {
         self.marker == Some(b'-')
     }
 
-    /// Rewrite the geometry so that its parameter direction is the owning
-    /// edge direction. Only lines, circles and ellipses carry the marker.
-    fn into_edge_oriented(mut self, markers: CurveMarkers) -> Self {
-        if self.marker.is_none() || self.marker != markers.against_edge() {
-            return self;
+    /// Rewrite the geometry and its parameter range so that the parameter
+    /// direction is the owning edge direction. Returns whether the curve was
+    /// turned.
+    fn orient_to_edge(
+        &mut self,
+        ctx: &DecodeContext<'_>,
+        markers: CurveMarkers,
+    ) -> Result<bool, cadmpeg_core::CodecError> {
+        let (Some(marker), Some(against_edge)) = (self.marker, markers.against_edge()) else {
+            return Ok(false);
+        };
+        // A bounded curve runs from its first bound to its second. When the first has the larger
+        // parameter, that is against the source curve.
+        let descending = self
+            .parameter_range
+            .is_some_and(|range| range.get()[0] > range.get()[1]);
+        if (marker == against_edge) == descending {
+            return Ok(false);
         }
-        if let CurveGeometry::Solved(solved) = &mut self.geometry {
-            match solved {
-                SolvedCurveGeometry::Line(line) => line.reverse_parameterization(),
-                SolvedCurveGeometry::Circle(circle) => circle.reverse_parameterization(),
-                SolvedCurveGeometry::Ellipse(ellipse) => ellipse.reverse_parameterization(),
-                _ => {}
-            }
+        self.turn(ctx)
+    }
+
+    /// Reverse the parameter direction of the geometry and its parameter range. Returns whether
+    /// the geometry has a direction.
+    fn turn(&mut self, ctx: &DecodeContext<'_>) -> Result<bool, cadmpeg_core::CodecError> {
+        let CurveGeometry::Solved(solved) = &mut self.geometry else {
+            return Ok(false);
+        };
+        match solved {
+            SolvedCurveGeometry::Line(line) => line.reverse_parameterization(),
+            SolvedCurveGeometry::Circle(circle) => circle.reverse_parameterization(),
+            SolvedCurveGeometry::Ellipse(ellipse) => ellipse.reverse_parameterization(),
+            SolvedCurveGeometry::Nurbs(curve) => curve.reverse_parameterization(ctx)?,
+            _ => return Ok(false),
         }
-        self
+        // Each reversal maps the parameter `t` to `-t`.
+        self.parameter_range = self
+            .parameter_range
+            .map(cadmpeg_ir::units::FiniteVector::<2>::reversed_negated);
+        Ok(true)
     }
 }
 
@@ -249,6 +278,8 @@ pub(crate) struct SurfaceCarrier {
     pub(crate) end: usize,
     pub(crate) geometry: SurfaceGeometry,
     orientation_reversed: bool,
+    /// The marker of the record is `0x2d`: the surface normal is the opposite of the natural one.
+    record_reversed: bool,
 }
 
 fn analytic_marker_candidates(body: &[u8], hdr: usize) -> Option<Vec<usize>> {
@@ -429,6 +460,7 @@ fn decode_carrier_values(
             end,
             geometry,
             orientation_reversed: tt == tag::TORUS && v[6].is_sign_negative(),
+            record_reversed: marker == 0x2d,
         })
     };
     let g = match tt {
@@ -563,7 +595,8 @@ pub(crate) fn patch_nurbs_by_attr(
     let Some(indexed) = carriers.curve(attr) else {
         return Ok(false);
     };
-    let carrier = indexed.carrier();
+    let mut carrier = indexed.carrier().clone();
+    carrier.orient_to_edge(ctx, CurveMarkers::SolidWorks)?;
     let Some(SolvedCurveGeometry::Nurbs(old)) = carrier.geometry.solved() else {
         return Ok(false);
     };
@@ -1167,5 +1200,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod curve_direction_tests;
 #[cfg(test)]
 mod patch_tests;

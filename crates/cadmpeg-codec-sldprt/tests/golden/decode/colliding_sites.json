@@ -28,42 +28,42 @@
           "id": "sldprt:brep:coedge#30@block@250",
           "owner_loop": "sldprt:brep:loop#20@block@250",
           "radial_next": "sldprt:brep:coedge#30@block@250",
-          "sense": "forward"
+          "sense": "reversed"
         },
         {
           "edge": "sldprt:brep:edge#40@block@8",
           "id": "sldprt:brep:coedge#30@block@8",
           "owner_loop": "sldprt:brep:loop#20@block@8",
           "radial_next": "sldprt:brep:coedge#30@block@8",
-          "sense": "forward"
+          "sense": "reversed"
         },
         {
           "edge": "sldprt:brep:edge#41@block@250",
           "id": "sldprt:brep:coedge#31@block@250",
           "owner_loop": "sldprt:brep:loop#20@block@250",
           "radial_next": "sldprt:brep:coedge#31@block@250",
-          "sense": "forward"
+          "sense": "reversed"
         },
         {
           "edge": "sldprt:brep:edge#41@block@8",
           "id": "sldprt:brep:coedge#31@block@8",
           "owner_loop": "sldprt:brep:loop#20@block@8",
           "radial_next": "sldprt:brep:coedge#31@block@8",
-          "sense": "forward"
+          "sense": "reversed"
         },
         {
           "edge": "sldprt:brep:edge#42@block@250",
           "id": "sldprt:brep:coedge#32@block@250",
           "owner_loop": "sldprt:brep:loop#20@block@250",
           "radial_next": "sldprt:brep:coedge#32@block@250",
-          "sense": "forward"
+          "sense": "reversed"
         },
         {
           "edge": "sldprt:brep:edge#42@block@8",
           "id": "sldprt:brep:coedge#32@block@8",
           "owner_loop": "sldprt:brep:loop#20@block@8",
           "radial_next": "sldprt:brep:coedge#32@block@8",
-          "sense": "forward"
+          "sense": "reversed"
         }
       ],
       "configurations": [
@@ -158,8 +158,8 @@
           "boundary": {
             "coedges": [
               "sldprt:brep:coedge#30@block@250",
-              "sldprt:brep:coedge#31@block@250",
-              "sldprt:brep:coedge#32@block@250"
+              "sldprt:brep:coedge#32@block@250",
+              "sldprt:brep:coedge#31@block@250"
             ],
             "kind": "ring"
           },
@@ -170,8 +170,8 @@
           "boundary": {
             "coedges": [
               "sldprt:brep:coedge#30@block@8",
-              "sldprt:brep:coedge#31@block@8",
-              "sldprt:brep:coedge#32@block@8"
+              "sldprt:brep:coedge#32@block@8",
+              "sldprt:brep:coedge#31@block@8"
             ],
             "kind": "ring"
           },

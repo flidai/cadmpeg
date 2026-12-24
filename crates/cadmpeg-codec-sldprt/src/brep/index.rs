@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::{
-    blend, intersection, offset, spline, subset, sweep, Carrier, CurveCarrier, SurfaceCarrier,
+    blend, intersection, offset, spline, subset, surface_curve, sweep, Carrier, CurveCarrier,
+    SurfaceCarrier,
 };
 use cadmpeg_core::decode::DecodeContext;
 use cadmpeg_ir::report::loss::LossNote;
@@ -8,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 /// An exact carrier or a derived intersection carrier.
+#[derive(Debug)]
 pub(super) enum IndexedCurve {
     Exact(CurveCarrier),
     Derived(intersection::IntersectionCarrier),
@@ -19,6 +21,22 @@ impl IndexedCurve {
         match self {
             Self::Exact(carrier) => carrier,
             Self::Derived(intersection) => &intersection.carrier,
+        }
+    }
+
+    fn carrier_mut(&mut self) -> &mut CurveCarrier {
+        match self {
+            Self::Exact(carrier) => carrier,
+            Self::Derived(intersection) => &mut intersection.carrier,
+        }
+    }
+
+    /// The support-UV rows belong to the chart points of the curve and turn with them.
+    fn reverse_support_uv(&mut self) {
+        if let Self::Derived(intersection) = self {
+            for row in intersection.support_data.support_uv.iter_mut().flatten() {
+                row.reverse();
+            }
         }
     }
 }
@@ -41,6 +59,8 @@ pub(super) struct CarrierIndex {
     /// Carriers read with the wide-pointer framing: attribute, curve or surface, and whether a
     /// reference needs more than sixteen bits. Filled only when the scan is told to count.
     pub(super) wide_read: Vec<(u16, bool, bool)>,
+    /// Session work spent on the surfaces of rolling-ball blends.
+    pub(super) blend_work: std::cell::Cell<u64>,
 }
 
 impl CarrierIndex {
@@ -152,7 +172,7 @@ impl CarrierIndex {
         self.blend_support_pairs.get(&attr)
     }
 
-    fn insert_intersection(
+    pub(super) fn insert_intersection(
         &mut self,
         ctx: &DecodeContext<'_>,
         intersection: intersection::IntersectionCarrier,
@@ -165,6 +185,22 @@ impl CarrierIndex {
         self.curves
             .entry(intersection.carrier.attr)
             .or_insert(IndexedCurve::Derived(intersection));
+        Ok(())
+    }
+
+    /// Index a curve unless its identity already has a carrier.
+    fn insert_missing_curve(
+        &mut self,
+        ctx: &DecodeContext<'_>,
+        curve: IndexedCurve,
+    ) -> Result<(), cadmpeg_core::CodecError> {
+        let attr = curve.carrier().attr;
+        ctx.admit_hash_map_entry(
+            &mut self.curves,
+            &attr,
+            "index SLDPRT surface curve carriers",
+        )?;
+        self.curves.entry(attr).or_insert(curve);
         Ok(())
     }
 
@@ -225,15 +261,37 @@ impl CarrierIndex {
 }
 
 impl CarrierIndex {
-    /// Turn each exact compact curve toward its owning edge, as `markers` reads the stored
+    /// Turn each curve toward its owning edge, as `markers` reads the stored
     /// orientation marker. Patching reads the stored form, so only a decode applies this.
-    pub(super) fn into_edge_oriented(mut self, markers: super::CurveMarkers) -> Self {
+    pub(super) fn into_edge_oriented(
+        mut self,
+        ctx: &DecodeContext<'_>,
+        markers: super::CurveMarkers,
+    ) -> Result<Self, cadmpeg_core::CodecError> {
         for curve in self.curves.values_mut() {
-            if let IndexedCurve::Exact(carrier) = curve {
-                *carrier = carrier.clone().into_edge_oriented(markers);
+            if curve.carrier_mut().orient_to_edge(ctx, markers)? {
+                curve.reverse_support_uv();
             }
         }
-        self
+        Ok(self)
+    }
+
+    /// Reverse the parameter direction of one curve that its marker describes.
+    ///
+    /// The curve of a tolerant edge belongs to a coedge, and its marker describes the direction of
+    /// that coedge. [`Self::into_edge_oriented`] applies the marker as for an edge, so the curve of
+    /// a reversed coedge has to be turned once more.
+    pub(super) fn turn_curve(
+        &mut self,
+        ctx: &DecodeContext<'_>,
+        attr: u16,
+    ) -> Result<(), cadmpeg_core::CodecError> {
+        if let Some(curve) = self.curves.get_mut(&attr) {
+            if curve.carrier().marker.is_some() && curve.carrier_mut().turn(ctx)? {
+                curve.reverse_support_uv();
+            }
+        }
+        Ok(())
     }
 }
 
@@ -261,7 +319,7 @@ pub(super) fn scan_carriers(
     body: &[u8],
     markers: super::CurveMarkers,
 ) -> Result<CarrierIndex, cadmpeg_core::CodecError> {
-    Ok(scan_carriers_stored(ctx, body)?.into_edge_oriented(markers))
+    scan_carriers_stored(ctx, body)?.into_edge_oriented(ctx, markers)
 }
 
 /// Scan the carriers with the stored parameter direction of every curve.
@@ -324,9 +382,6 @@ pub(super) fn scan_carriers_with(
     for carrier in spline::scan_surface_carriers(ctx, body, &mut lane_refusals)?.into_values() {
         out.insert(ctx, Carrier::Surface(carrier))?;
     }
-    for carrier in subset::scan(ctx, body, &out)? {
-        out.insert(ctx, Carrier::Curve(carrier))?;
-    }
     out.sweeps = sweep::scan_sweep_carriers(ctx, body)?;
     let blend::BlendCarriers { blends, pairs } = blend::scan(ctx, body, wide)?;
     out.blends = blends;
@@ -336,6 +391,16 @@ pub(super) fn scan_carriers_with(
         intersection::scan_intersection_carriers(ctx, body, wide, &mut lane_refusals)?.into_values()
     {
         out.insert_intersection(ctx, intersection)?;
+    }
+    for carrier in surface_curve::scan(ctx, body, &out)? {
+        out.insert_missing_curve(ctx, IndexedCurve::Exact(carrier))?;
+    }
+    // A bounded curve can name an exact curve, a surface curve, or an intersection curve.
+    for curve in subset::scan(ctx, body, &out)? {
+        match curve {
+            IndexedCurve::Exact(carrier) => out.insert(ctx, Carrier::Curve(carrier))?,
+            IndexedCurve::Derived(intersection) => out.insert_intersection(ctx, intersection)?,
+        }
     }
     out.lane_refusals = lane_refusals;
     Ok(out)
